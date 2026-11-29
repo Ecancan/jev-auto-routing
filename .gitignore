@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+node_modules/
+routes.json
+dashboard-host.json
+capability_matrix.json
+capability_matrix.md
+backups/
+artifacts/
+*.sqlite3*
+*.log
+*.bak*
+.DS_Store
+credentials.json
+auth_health.json
+._*
+.DS_Store

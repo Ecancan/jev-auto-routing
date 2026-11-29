@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+"""Loopback-only OpenAI Chat Completions provider for Hermes and OpenCode.
+
+The visible model stays `auto`; Jev selects an upstream per user turn. Codex
+OAuth is used by Hermes in this process, never exported to a client.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import os
+from pathlib import Path
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+import catalog
+import ledger
+import pool
+import router
+import auth_health
+import management
+import sqlite3
+
+LOG = logging.getLogger("jev.proxy")
+MAX_REQUEST = 16 * 1024 * 1024
+HOST = "127.0.0.1"
+PORT = 8766
+# Statuses that mean "this credential is exhausted/broken right now", not a
+# transient network blip: skip it until its cooldown, don't just error out.
+QUOTA_STATUS_CODES = {401, 402, 403, 429}
+# Hermes reaches OpenCode Go either through the OpenCode Console plugin (OAuth) or the built-in
+# opencode-go provider (API key); both front the same gateway and need x-opencode-session.
+OPENCODE_PROVIDERS = frozenset({"opencode-console", "opencode-go"})
+
+
+def _status_code(exc):
+    for attr in ("status_code", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+    response = getattr(exc, "response", None)
+    value = getattr(response, "status_code", None) if response is not None else None
+    return value if isinstance(value, int) else None
+
+def record_event(*args, **kwargs):
+    """Telemetry must never prevent a model reply."""
+    try:
+        # args: session, kind, provider, model, workload, status, reason, model_reason, route, usage, cost_basis
+        ledger.record(*args, **kwargs)
+    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        LOG.warning("usage ledger unavailable: %s", type(exc).__name__)
+
+
+def openrouter_key():
+    if management.STORE.exists():
+        return management.stored_key()  # Empty store is an explicit runtime disconnect.
+    key = os.environ.get("OPENROUTER_API_KEY", "")
+    if not key:
+        try:
+            # Backward-compatible runtime lookup through Hermes's public resolver,
+            # not direct reads/copies of its protected .env or auth store.
+            from hermes_cli.auth import resolve_api_key_provider_credentials
+            key = resolve_api_key_provider_credentials("openrouter").get("api_key") or ""
+        except Exception:
+            pass
+    if not key:
+        # Some Hermes versions route OpenRouter through the custom-provider
+        # path rather than the API-key resolver above; fall back to reading
+        # the same .env Hermes itself loads (never copied elsewhere).
+        env_file = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / ".env"
+        if env_file.is_file():
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                if line.startswith("OPENROUTER_API_KEY="):
+                    key = line.partition("=")[2].strip().strip('"').strip("'")
+                    break
+    return key
+
+
+def user_text(message):
+    content = message.get("content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(part.get("text", "") for part in content
+                         if isinstance(part, dict) and isinstance(part.get("text"), str))
+    return ""
+
+
+def session_key(body, headers):
+    explicit = headers.get("X-Jev-Session", "")
+    if explicit:
+        return explicit[:200]
+    # Stable across tool calls and follow-ups, without reading a harness's DB.
+    messages = body["messages"]
+    first = next((user_text(m) for m in messages if m.get("role") == "user"), "")
+    return hashlib.sha256(first.encode()).hexdigest()
+
+
+def select_upstream(prompt, decision, cfg, key, tools_required, usage_sink=None):
+    """Discover eligible models, then ask Jev to choose a validated ID."""
+    route = cfg["routes"][decision["route"]]
+    if decision["route"] == "subscription" and isinstance(route, list):
+        route = next((c for c in route if c["provider"] == decision["provider"]), route[0])
+    fallback = route["model"]
+    workload = decision.get("workload", "general")
+    if decision["provider"] == "openai-codex":
+        try:
+            models = catalog.codex_models(fallback)
+        except (OSError, KeyError, ValueError, RuntimeError, ImportError):
+            models = {fallback: {"description": "Configured fallback"}}
+        scores, metric = catalog.benchmark_scores(key, workload) if key else ({}, "")
+        choices = {name: (str(info.get("description") or "OAuth model")[:140] + "; " +
+                          (f"{metric}={scores['openai/' + name]:g}" if 'openai/' + name in scores else "no comparable published score"))
+                   for name, info in models.items()}
+    elif decision["provider"] == "openrouter":
+        policy = cfg.get("model_selection", {}).get(decision["route"], {})
+        models, scores = catalog.openrouter_models(key, workload, policy, fallback, tools_required)
+        if not models:
+            raise RuntimeError("No eligible OpenRouter models under cost/context/tool limits")
+        metric = catalog.BENCHMARKS.get(workload, catalog.BENCHMARKS["general"])[1]
+        choices = {}
+        for model in models:
+            input_cost, output_cost = catalog.price(model)
+            score = f"{metric}={scores[model['id']]:g}" if model["id"] in scores else "no comparable published score"
+            choices[model["id"]] = (f"{score}; ${input_cost:g}/${output_cost:g} per million input/output tokens; "
+                                    f"context {model['context_length']} tokens")
+    else:
+        # Other subscription credentials (e.g. a native Anthropic or
+        # OpenCode OAuth/API-key client) expose exactly the one model their
+        # plan grants; there is no catalog of alternates to pick among.
+        return fallback, "fixed_subscription_model"
+    return router.select_candidate(prompt, choices, cfg, key, fallback, usage_sink=usage_sink)
+
+
+def _opencode_extra_headers(provider, seed=None):
+    """OpenCode Go rejects requests without x-opencode-session (400 MissingSessionID)."""
+    if provider not in OPENCODE_PROVIDERS:
+        return None
+    sid = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32] if seed else uuid.uuid4().hex
+    return {"x-opencode-session": sid}
+
+
+# ---------------------------------------------------------------- subscription pool
+
+POOL_INSTRUCTIONS = (
+    "Choose one model from this pre-ranked shortlist for this exact task. Balance (1) solving it reliably and "
+    "(2) preserving flat-rate subscription quota: when quality is comparable prefer the cheaper model and the "
+    "subscription with the lower recent share. The first option is the router's recommendation; choose another "
+    "only for a clear task-specific reason. Do not invent benchmarks.")
+_LIMIT_CACHE = {"ts": 0.0, "data": {}, "key": None}
+_MATRIX_CACHE = {"mtime": None, "rows": []}
+
+
+def pool_mode(cfg):
+    return (cfg or {}).get("routing_mode") == "subscription_pool"
+
+
+def pool_credential(cfg, provider):
+    """Name the credential as `hermes auth list` / auth_health know it."""
+    for entry in (cfg.get("pool") or {}).get("subscriptions", []):
+        if entry.get("provider") == provider:
+            return entry.get("credential", provider)
+    subs = cfg["routes"]["subscription"]
+    for entry in subs if isinstance(subs, list) else [subs]:
+        if entry.get("provider") == provider:
+            return entry.get("credential", provider)
+    return provider
+
+
+def matrix_rows(cfg):
+    path = Path(__file__).with_name((cfg.get("pool") or {}).get("matrix", "capability_matrix.json"))
+    mtime = path.stat().st_mtime
+    if _MATRIX_CACHE["mtime"] != mtime:
+        _MATRIX_CACHE.update(mtime=mtime, rows=pool.load_matrix(path))
+    return _MATRIX_CACHE["rows"]
+
+
+def real_limits(ttl=120, providers=None):
+    """Real account limit windows for each pool subscription Hermes can report on. Hermes
+    versions/credentials that cannot (e.g. a long-lived Claude inference token answers the OAuth
+    usage endpoint with 403) simply contribute nothing; those subscriptions are balanced from
+    the local ledger plus live 429 signals."""
+    now = time.time()
+    providers = tuple(providers or ("openai-codex",))
+    if _LIMIT_CACHE.get("key") == providers and now - _LIMIT_CACHE["ts"] < ttl:
+        return _LIMIT_CACHE["data"]
+    data = {}
+    try:
+        from agent.account_usage import fetch_account_usage
+    except ImportError:
+        fetch_account_usage = None
+    for provider in providers:
+        if fetch_account_usage is None:
+            break
+        try:
+            snap = fetch_account_usage(provider, read_only=True)
+            if snap is not None and snap.available:
+                # Model-scoped windows (e.g. Claude "Opus week") cap one family, not the account.
+                data[provider] = [
+                    {"label": w.label, "used_percent": w.used_percent,
+                     "reset_at": w.reset_at.timestamp() if w.reset_at else None}
+                    for w in snap.windows if getattr(w, "scope", "account") == "account"]
+        except Exception as exc:  # limits are an optimisation; never block routing
+            LOG.debug("%s usage unavailable: %s", provider, type(exc).__name__)
+    _LIMIT_CACHE.update(ts=now, data=data, key=providers)
+    return data
+
+
+def pool_select(prompt, decision, cfg, key, usage_sink=None):
+    """Rank the whole pool, let Jev choose from a diverse shortlist, return
+    (chosen Candidate, reason, ordered failover list of dicts, summary str) or None."""
+    rows = matrix_rows(cfg)
+    now = time.time()
+    s = pool.settings(cfg)
+    try:
+        usage = ledger.usage_rows(now - 86400)
+    except (OSError, sqlite3.Error):
+        usage = []
+    shares = pool.usage_shares(usage, rows, now, prior=s["share_prior_tokens"], providers=s["target_share"])
+    health = auth_health.load()
+    ranked = pool.rank(decision.get("workload", "general"), decision.get("difficulty", "moderate"), rows, cfg,
+                       shares=shares, limits=real_limits(providers=tuple(s["target_share"])),
+                       available=lambda p: auth_health.is_available(pool_credential(cfg, p), health), now=now)
+    if not ranked:
+        return None
+    short = pool.shortlist(ranked, cfg)
+    ident = lambda c: f"{c.provider}::{c.model}"
+    choices = {ident(c): pool.describe(c, decision.get("workload", "general"), shares) for c in short}
+    picked, reason = router.select_candidate(prompt, choices, cfg, key, ident(short[0]),
+                                             usage_sink=usage_sink, instructions=POOL_INSTRUCTIONS)
+    if reason.startswith("model_decision_error") or reason == "no_model_decision":
+        # OpenRouter Jev unavailable (no key, spend limit, outage): same choice via the chat backends.
+        picked, reason = router.select_candidate_via_chat(
+            prompt, choices, cfg, decision_chat_fn, ident(short[0]), usage_sink=usage_sink,
+            instructions=POOL_INSTRUCTIONS)
+    chosen = next((c for c in short if ident(c) == picked), short[0])
+    pool.remember(chosen.provider, chosen.model)
+    failover = [chosen.as_dict()] + [c.as_dict() for c in ranked if c is not chosen][:15]
+    day = shares.get(86400, {})
+    summary = " ".join(f"{p.split('-')[0]}={day.get(p, 0):.0%}" for p in s["target_share"])
+    return chosen, reason, failover, summary
+
+
+def decision_chat_fn(provider, model, messages):
+    """Run a Jev-emulation chat call through Hermes's own provider resolver
+    (same mechanism as `subscription_completion`), so decision-making can
+    use a Jev model hosted outside OpenRouter (e.g. OpenCode Console's own
+    `jev-1.13`) without ever duplicating that credential."""
+    from agent.auxiliary_client import resolve_provider_client
+    client, resolved_model = resolve_provider_client(provider, model=model)
+    if client is None:
+        raise RuntimeError(f"Hermes {provider} credentials are not connected for decisions")
+    try:
+        result = client.chat.completions.create(model=resolved_model or model, messages=messages, timeout=30,
+                                                extra_headers=_opencode_extra_headers(provider))
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            close_fn()
+    content = result.choices[0].message.content
+    usage = getattr(result, "usage", None)
+    usage_dict = ({"prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
+                   "completion_tokens": getattr(usage, "completion_tokens", 0) or 0}
+                  if usage is not None else None)
+    return content, usage_dict
+
+
+def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None):
+    messages = body["messages"]
+    users = [user_text(m) for m in messages if m.get("role") == "user"]
+    latest = users[-1] if users else ""
+    if sid is None:
+        sid = session_key(body, headers)
+    prior = states.get(sid)
+    if prior and (not users or latest == prior["last_user"]):
+        return prior["decision"]
+    # A tool-only continuation belongs to the last decision. Do not let a tool
+    # result become a new user prompt sent to Jev.
+    if not latest.strip():
+        route, _ = router.pick_subscription(cfg)
+        decision = {"route": "subscription", "provider": route["provider"],
+                    "model": route["model"], "reason": "no_text"}
+        states[sid] = {"decision": decision, "last_user": latest, "task": ""}
+        return decision
+    state = {sid: {"route": prior["decision"]["route"], "task": prior["task"]}} if prior else {}
+    captured_usage = []
+    def sink_with_capture(usage):
+        captured_usage.append(usage)
+        if usage_sink is not None:
+            usage_sink(usage)
+    decision = router.resolve(latest, sid, cfg, state, key,
+                              credits_checker=router.openrouter_balance, usage_sink=sink_with_capture,
+                              decision_chat_fn=decision_chat_fn)
+    if pool_mode(cfg):
+        # Every new user prompt is re-decided across the whole pool (no same-task pinning);
+        # tool-call continuations of the same prompt returned the prior decision above.
+        selected = None
+        try:
+            selected = pool_select(latest, decision, cfg, key, usage_sink=sink_with_capture)
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+            LOG.warning("pool selection failed (%s); using legacy routing", type(exc).__name__)
+        if selected is not None:
+            chosen, model_reason, failover, summary = selected
+            decision.update(route="subscription", provider=chosen.provider, model=chosen.model,
+                            model_reason=model_reason, alternatives=failover, pool_shares=summary,
+                            pool_score=round(chosen.score, 3))
+            state[sid]["route"] = "subscription"
+        else:
+            # Every subscription excluded (exhausted / cooling down): last resort is OpenRouter.
+            budget = cfg["routes"]["budget"]
+            decision.update(route="budget", provider=budget["provider"], model=budget["model"],
+                            reason="all_subscriptions_unavailable")
+            decision["model"], decision["model_reason"] = select_upstream(
+                latest, decision, cfg, key, bool(body.get("tools")), usage_sink=sink_with_capture)
+            state[sid]["route"] = "budget"
+    elif prior and decision["reason"] == "same_task" and decision["provider"] == prior["decision"]["provider"]:
+        decision["model"] = prior["decision"]["model"]
+        decision["model_reason"] = "same_task"
+    else:
+        try:
+            decision["model"], decision["model_reason"] = select_upstream(
+                latest, decision, cfg, key, bool(body.get("tools")), usage_sink=sink_with_capture)
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+            if decision["provider"] != "openrouter":
+                raise
+            LOG.warning("OpenRouter catalog unavailable (%s); using subscription", type(exc).__name__)
+            route, _ = router.pick_subscription(cfg)
+            decision.update(route="subscription", provider=route["provider"], model=route["model"],
+                            model_reason="catalog_unavailable")
+            decision["model"], _ = select_upstream(latest, decision, cfg, key,
+                                                    bool(body.get("tools")), usage_sink=sink_with_capture)
+            state[sid]["route"] = "subscription"
+    # One ledger entry per real decision API response, including model selection.
+    for usage in captured_usage:
+        record_event(sid, "decision", "openrouter", cfg["decision_model"], "routing", "complete",
+                     decision.get("reason", ""), decision.get("model_reason", ""), decision["route"], usage,
+                     "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported")
+    states[sid] = {"decision": decision, "last_user": latest, "task": state[sid]["task"]}
+    return decision
+
+
+def codex_completion(body, model):
+    # Use Hermes's own OAuth credential refresh, Chat -> Responses conversion,
+    # streaming collector, and function-call normalizer. Never copy its token.
+    from agent.auxiliary_client import _build_codex_client
+    client, _ = _build_codex_client(model)
+    if client is None:
+        raise RuntimeError("Hermes openai-codex OAuth is not connected")
+    try:
+        return client.chat.completions.create(
+            model=model, messages=body["messages"], tools=body.get("tools"),
+            tool_choice=body.get("tool_choice", "auto"), timeout=180,
+        )
+    finally:
+        client.close()
+
+
+def subscription_completion(provider, model, body):
+    """Generic path for any other subscription credential Hermes already
+    manages (e.g. a native Anthropic plan, or an OpenCode OAuth/API-key
+    account) via Hermes's own provider resolver; the token/key never leaves
+    this process."""
+    from agent.auxiliary_client import resolve_provider_client
+    client, resolved_model = resolve_provider_client(provider, model=model)
+    if client is None:
+        raise RuntimeError(f"Hermes {provider} credentials are not connected")
+    try:
+        return client.chat.completions.create(
+            model=resolved_model or model, messages=body["messages"], tools=body.get("tools"),
+            tool_choice=body.get("tool_choice", "auto"), timeout=180,
+            extra_headers=_opencode_extra_headers(
+                provider, next((str(m.get("content")) for m in body["messages"] if m.get("role") == "user"), None)),
+        )
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def subscription_payload(result):
+    choice = result.choices[0]
+    message = {"role": "assistant", "content": choice.message.content}
+    if choice.message.tool_calls:
+        message["tool_calls"] = [
+            {"id": t.id, "type": "function", "function": {"name": t.function.name, "arguments": t.function.arguments}}
+            for t in choice.message.tool_calls
+        ]
+    usage = result.usage
+    return {"id": "chatcmpl-jev-" + uuid.uuid4().hex, "object": "chat.completion",
+            "created": int(time.time()), "model": "auto",
+            "choices": [{"index": 0, "message": message, "finish_reason": choice.finish_reason}],
+            "usage": {"prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
+                      "completion_tokens": getattr(usage, "completion_tokens", 0) or 0,
+                      "total_tokens": getattr(usage, "total_tokens", 0) or 0}}
+
+
+def stream_chunks(payload):
+    base = {"id": payload["id"], "object": "chat.completion.chunk",
+            "created": payload["created"], "model": "auto"}
+    msg = payload["choices"][0]["message"]
+    yield {**base, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}
+    if msg.get("content"):
+        yield {**base, "choices": [{"index": 0, "delta": {"content": msg["content"]}, "finish_reason": None}]}
+    for i, tc in enumerate(msg.get("tool_calls", [])):
+        yield {**base, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": i, **tc}]}, "finish_reason": None}]}
+    yield {**base, "choices": [{"index": 0, "delta": {},
+                                "finish_reason": payload["choices"][0]["finish_reason"]}]}
+
+
+class Handler(BaseHTTPRequestHandler):
+    cfg = None
+    config_path = router.DEFAULT_CONFIG
+    states = {}
+    key = ""
+    local_token = ""
+
+    def send_json(self, status, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if not management.local_request(self):
+            return self.send_json(403, {"error": {"message": "loopback host required"}})
+        if self.path.startswith("/api/") and management.get(self):
+            return
+        if self.path == "/dashboard":
+            data = Path(__file__).with_name("dashboard.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if self.path == "/api/stats":
+            import socket
+            stats = ledger.snapshot()
+            try:
+                machine = json.loads(Path(__file__).with_name('dashboard-host.json').read_text())['machine']
+            except (OSError, ValueError, KeyError, TypeError):
+                machine = '—'
+            stats['identity'] = {'machine': machine, 'hostname': socket.gethostname(),
+                                 'routing_mode': self.get_config().get('routing_mode', 'legacy')}
+            return self.send_json(200, stats)
+        if self.path == "/api/config":
+            return self.send_json(200, self.get_config())
+        if self.path == "/api/integrations/status":
+            return self.send_json(200, self.integrations_status())
+        if self.path in ("/health", "/v1/models"):
+            if self.path == "/health":
+                self.send_json(200, {"status": "ok"})
+            else:
+                self.send_json(200, {"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "jev-auto"}]})
+            return
+        self.send_json(404, {"error": {"message": "not found"}})
+
+    def do_POST(self):
+        try:
+            return self.handle_post()
+        except ValueError as exc:
+            message = str(exc) if self.path.startswith("/api/") else "Invalid request or backend response"
+            return self.send_json(400, {"error": {"message": message}})
+        except Exception as exc:
+            LOG.warning("request failed: %s", type(exc).__name__)
+            return self.send_json(502, {"error": {"message": "Backend unavailable; see provider status"}})
+
+    def handle_post(self):
+        if not management.local_request(self):
+            return self.send_json(403, {"error": {"message": "same-origin loopback required"}})
+        if self.path != "/api/session" and not management.authorized(self):
+            return self.send_json(401, {"error": {"message": "invalid local bearer token"}})
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self.send_json(400, {"error": {"message": "invalid content length"}})
+        if size < 1 or size > MAX_REQUEST:
+            return self.send_json(413, {"error": {"message": "invalid request size"}})
+        try:
+            body = json.loads(self.rfile.read(size))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self.send_json(400, {"error": {"message": "malformed JSON"}})
+
+        if not isinstance(body, dict):
+            return self.send_json(400, {"error": {"message": "JSON object required"}})
+        if self.path.startswith("/api/") and management.post(self, body):
+            return
+
+        if self.path == "/v1/chat/completions":
+            if body.get("model") != "auto" or not isinstance(body.get("messages"), list) or not body["messages"]:
+                return self.send_json(400, {"error": {"message": "model must be auto and messages nonempty"}})
+            sid = hashlib.sha256(session_key(body, self.headers).encode()).hexdigest()[:12]
+            if any(not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user", "assistant", "tool", "function") for m in body["messages"]):
+                return self.send_json(400, {"error": {"message": "invalid message structure"}})
+            with management.LOCK:
+                decision = choose_route(body, self.headers, self.states, self.cfg, self.key, sid=sid, usage_sink=None)
+            LOG.info("session=%s workload=%s difficulty=%s route=%s provider=%s model=%s reason=%s model_reason=%s score=%s shares24h=[%s]", sid, decision.get("workload", "general"), decision.get("difficulty", "-"), decision["route"], decision["provider"], decision["model"], decision["reason"], decision.get("model_reason", ""), decision.get("pool_score", "-"), decision.get("pool_shares", ""))
+            if decision["provider"] == "openrouter":
+                return self.openrouter(body, decision, sid)
+            payload = self.run_subscription(body, decision, sid)
+            if payload is None:  # degraded to openrouter mid-request; it already replied
+                return
+            if not body.get("stream"):
+                return self.send_json(200, payload)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            for chunk in stream_chunks(payload):
+                self.wfile.write(b"data: " + json.dumps(chunk, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+
+        self.send_json(404, {"error": {"message": "not found"}})
+
+    def run_subscription(self, body, decision, sid):
+        """Execute a subscription-route completion; on a quota/auth failure
+        (401/402/403/429) at the moment of the real call -- which `hermes
+        auth list` may not know about yet -- mark that exact credential
+        cooling down and retry the next healthy subscription candidate, then
+        finally degrade to the budget (OpenRouter) route. Returns the OpenAI
+        response payload, or None if it already answered via self.openrouter."""
+        candidates = decision.get("alternatives") or self.cfg["routes"]["subscription"]
+        candidates = candidates if isinstance(candidates, list) else [candidates]
+        tried = set()
+        while True:
+            provider, model = decision["provider"], decision["model"]
+            try:
+                if provider == "openai-codex":
+                    completion = codex_completion(body, model)
+                else:
+                    completion = subscription_completion(provider, model, body)
+                payload = subscription_payload(completion)
+            except Exception as exc:
+                record_event(sid, "inference", provider, model, decision.get("workload", "general"), "error",
+                             decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
+                             None, "subscription")
+                code = _status_code(exc)
+                tried.add(provider)
+                remaining = [c for c in candidates if c["provider"] not in tried]
+                if code in QUOTA_STATUS_CODES:
+                    # A specific, recognizable quota/auth signal: remember it so the *next*
+                    # request skips this credential too, until the provider's own reset hint.
+                    auth_health.record_failure(pool_credential(self.cfg, provider),
+                                               backoff=pool.backoff_from_error(exc))
+                # Whatever the failure (recognized quota code or an opaque
+                # internal error, e.g. Hermes's own credential pool reporting
+                # "no available entries"), this credential cannot serve this
+                # request right now: move on rather than fail the user's turn.
+                if remaining:
+                    LOG.warning("Subscription %s failed (%s: %s); trying next candidate",
+                                provider, type(exc).__name__, code)
+                    next_candidate = remaining[0]
+                    decision = {**decision, "provider": next_candidate["provider"], "model": next_candidate["model"],
+                                "reason": "quota_exhausted_failover"}
+                    continue
+                LOG.warning("All subscription credentials exhausted/failed (%s: %s); degrading to budget route",
+                            type(exc).__name__, code)
+                budget = self.cfg["routes"]["budget"]
+                decision = {**decision, "route": "budget", "provider": budget["provider"],
+                            "model": budget["model"], "reason": "all_subscriptions_exhausted"}
+                self.openrouter(body, decision, sid)
+                return None
+            record_event(sid, "inference", provider, model, decision.get("workload", "general"), "complete",
+                         decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
+                         payload["usage"], "subscription")
+            return payload
+
+    def openrouter(self, body, decision, sid):
+        model = decision["model"]
+        started = False
+        usage = None
+        try:
+            key = self.key
+            if not key:
+                raise RuntimeError("OPENROUTER_API_KEY missing")
+            outbound = {**body, "model": model}
+            if body.get("stream"):
+                outbound["stream_options"] = {**body.get("stream_options", {}), "include_usage": True}
+            request = urllib.request.Request("https://openrouter.ai/api/v1/chat/completions",
+                json.dumps(outbound).encode(),
+                {"Content-Type": "application/json", "Authorization": "Bearer " + key}, method="POST")
+            with urllib.request.urlopen(request, timeout=180) as upstream:
+                if body.get("stream"):
+                    self.send_response(upstream.status)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    started = True
+                    for line in upstream:
+                        if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
+                            event = json.loads(line[6:])
+                            if event.get("error"):
+                                raise RuntimeError("upstream stream error")
+                            if isinstance(event.get("usage"), dict):
+                                usage = event["usage"]
+                            event["model"] = "auto"
+                            line = b"data: " + json.dumps(event, ensure_ascii=False).encode() + b"\n"
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                else:
+                    payload = json.load(upstream)
+                    usage = payload.get("usage")
+                    payload["model"] = "auto"
+                record_event(sid, "inference", decision["provider"], model,
+                    decision.get("workload", "general"), "complete",
+                    decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
+                    usage, "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported")
+                if not body.get("stream"):
+                    return self.send_json(200, payload)
+        except Exception as exc:
+            record_event(sid, "inference", decision["provider"], model,
+                decision.get("workload", "general"), "error",
+                decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
+                usage, "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported")
+            code = exc.code if isinstance(exc, urllib.error.HTTPError) else 502
+            LOG.warning("OpenRouter failed (%s)", type(exc).__name__)
+            if not started:
+                return self.send_json(code, {"error": {"message": "OpenRouter request failed", "code": code}})
+            try:
+                self.wfile.write(b'data: {"error":{"message":"OpenRouter stream interrupted"}}\n\ndata: [DONE]\n\n')
+                self.wfile.flush()
+            except OSError:
+                pass
+
+    def log_message(self, fmt, *args):
+        LOG.info(fmt, *args)
+
+    def get_config(self):
+        """Return current routes.json configuration."""
+        return self.cfg
+
+    def integrations_status(self):
+        return management.status(self)
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="Jev Auto local provider (loopback only)")
+    parser.add_argument("--port", type=int, default=PORT)
+    args = parser.parse_args()
+    Handler.cfg = management.validate(router.read_config())
+    Handler.key = openrouter_key()
+    home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
+    Handler.local_token = (home / "jev-auto-token").read_text(encoding="utf-8").strip()
+    if not Handler.local_token:
+        raise RuntimeError("Empty local proxy token")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    with ThreadingHTTPServer((HOST, args.port), Handler) as server:
+        LOG.info("listening on %s:%s; key available=%s", HOST, args.port, bool(Handler.key))
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

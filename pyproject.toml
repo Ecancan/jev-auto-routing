@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jev-router"
+version = "0.3.0"
+description = "Loopback OpenAI-compatible provider that keeps `auto` visible while Jev routes upstream"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Ecancan" }]
+keywords = ["llm", "router", "openrouter", "jev", "hermes", "opencode"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Topic :: System :: Systems Administration",
+]
+# Runtime is stdlib-only on purpose: the proxy runs inside Hermes's managed
+# interpreter, whose dependency closure already provides the upstream SDKs.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-cov>=5"]
+
+[project.scripts]
+jev-router = "jev_router.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Ecancan/jev-auto-routing"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+jev_router = ["data/*.json", "data/*.html", "data/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+filterwarnings = ["error::DeprecationWarning:jev_router.*"]
+
+[tool.coverage.run]
+source = ["jev_router"]
+branch = true
+
+[tool.coverage.report]
+exclude_lines = ["if __name__ == .__main__.:", "raise NotImplementedError", "pragma: no cover"]

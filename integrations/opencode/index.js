@@ -4,13 +4,14 @@ import { Plugin } from "@opencode/plugin"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 
-const router = fileURLToPath(new URL("../../router.py", import.meta.url))
+// Repo checkout: <root>/src/jev_router; installed: whatever is on sys.path.
+const routerDir = fileURLToPath(new URL("../../src", import.meta.url))
 
 function classify(sessionID, text) {
   return new Promise((resolve, reject) => {
-    const child = spawn("python3", [router, "--prompt-file", "-", "--session", sessionID, "--harness", "opencode"], {
+    const child = spawn("python3", ["-m", "jev_router", "route", "--prompt-file", "-", "--session", sessionID, "--harness", "opencode"], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
+      env: { ...process.env, PYTHONPATH: [routerDir, process.env.PYTHONPATH].filter(Boolean).join(":") },
     })
     const timer = setTimeout(() => child.kill(), 20000)
     child.stdin.end(text)

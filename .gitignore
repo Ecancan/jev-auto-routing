@@ -1,17 +1,37 @@
+# --- Python -----------------------------------------------------------------
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# --- Node (OpenCode plugin) -------------------------------------------------
 node_modules/
+package-lock.json.tmp
+
+# --- Machine-specific / generated (never commit) ----------------------------
+# var/ holds this machine's routing policy, dashboard label, capability matrix
+# and any backups: it is state, not source. The tracked defaults live in
+# src/jev_router/data/.
+var/
 routes.json
 dashboard-host.json
 capability_matrix.json
 capability_matrix.md
 backups/
 artifacts/
-*.sqlite3*
+
+# --- Editor / OS ------------------------------------------------------------
+.DS_Store
+._*
 *.log
 *.bak*
-.DS_Store
-credentials.json
-auth_health.json
-._*
-.DS_Store
+*.orig
+*.swp

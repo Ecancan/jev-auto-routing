@@ -1,0 +1,18 @@
+[Unit]
+Description=Jev Auto router proxy (loopback 127.0.0.1:8766)
+After=network-online.target hermes-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/jev-router
+Environment=HERMES_HOME=%h/.hermes
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/sh %h/jev-router/scripts/serve.sh
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:%h/.hermes/logs/jev-proxy.log
+StandardError=append:%h/.hermes/logs/jev-proxy.log
+
+[Install]
+WantedBy=default.target

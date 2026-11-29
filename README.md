@@ -4,78 +4,89 @@ A loopback OpenAI Chat Completions service exposes **`auto`** as the sole model.
 The UI/session keeps `auto`; the server calls OpenRouter Jev to choose a route.
 `routes.json` controls the actual providers and models. The default subscription
 route uses **Hermes's existing openai-codex OAuth** through its auxiliary
-Chat→Responses adapter. Budget uses OpenRouter (DeepSeek v3.2 by default).
-Premium Claude is disabled unless `premium_enabled` is explicitly enabled.
+Chat→Responses adapter. Budget uses OpenRouter. Premium Claude is disabled
+unless `premium_enabled` is explicitly enabled.
 
-## Install (macOS/Linux machine with Hermes installed)
+## Install
 
-Copy this directory to the machine, authenticate Hermes with
-`hermes auth add openai-codex`, then put `OPENROUTER_API_KEY` in that machine's
-`$HERMES_HOME/.env` (never in the repo). Run:
-
-```bash
-python3 install.py --hermes --opencode    # choose either flag or both
-./serve.sh                               # loopback 127.0.0.1:8766
-```
-
-The installer creates a 0600 local bearer token in `$HERMES_HOME/jev-auto-token`
-and adds the matching `JEV_AUTO_API_KEY` to Hermes `.env`. OpenCode reads the
-token via `{file:...}`; the Codex OAuth token stays with Hermes. It merges the
-custom provider into OpenCode's existing config and does not change either
-app's default model. The server only listens on loopback, rejects requests
-without the bearer token, and uses Hermes's installed managed Python. On a
-machine with only OpenCode and no Hermes installation, this Codex-backed
-subscription route is unavailable; install Hermes there or change the route
-policy/implementation.
-
-**Choose:** Hermes `/model hermes-auto` (or `hermes chat -m hermes-auto -q ...`),
-OpenCode `jev-auto/auto` in its model picker (or
-`opencode run --standalone --model jev-auto/auto 'Hello'`). A manual model pick
-opts out by leaving the local provider. No source hook is needed. Hermes
-updates don't require reapplying `install_native.py`.
-
-**Check:** `curl http://127.0.0.1:8766/health` and
-`opencode models --standalone`; `python3 -m unittest -q test_router test_proxy`.
-The server prints only route metadata, not prompt text or API keys. It uses
-buffered Codex responses (streaming frames are emitted after the upstream
-response finishes); OpenRouter passes through streaming tokens live.
-OpenCode may issue multiple model requests per turn (e.g. title + agent).
-
-On this Mac, `~/Library/LaunchAgents/com.local.jev-auto.plist` has been staged
-but not activated because launchctl bootstrap is blocked inside the supervised
-Hermes gateway. The service is currently started as a persistent Hermes
-background process; for login auto-start, first stop that process on port 8766,
-then run this *in your own Terminal*:
+Requires Python 3.9+ and — for the subscription route — a machine with Hermes
+installed (`hermes auth add openai-codex`). Put `OPENROUTER_API_KEY` in that
+machine's `$HERMES_HOME/.env`, never in the repo.
 
 ```bash
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.jev-auto.plist
+git clone https://github.com/Ecancan/jev-auto-routing.git
+cd jev-auto-routing
+
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e .                # or: pip install -e '.[dev]' for tests
+
+jev-router install --hermes --opencode   # either flag or both
+jev-router                               # loopback 127.0.0.1:8766
 ```
+
+`scripts/serve.sh` is the supervised entry point: it picks the exact Python
+interpreter Hermes's own launcher uses (so the dependency closure and OAuth are
+available), then runs the package. Use it from a LaunchAgent/systemd unit.
+
+The installer creates a 0600 bearer token in `$HERMES_HOME/jev-auto-token`,
+adds the matching `JEV_AUTO_API_KEY` to Hermes `.env`, and merges the custom
+provider into OpenCode's config. It never changes either app's default model.
+The server listens on loopback only, rejects requests without the bearer token,
+and keeps the Codex OAuth token inside the Hermes process.
+
+**Choose:** Hermes `/model hermes-auto`, OpenCode `jev-auto/auto`.
+**Check:** `curl http://127.0.0.1:8766/health`, `jev-router --help`.
 
 **Privacy/cost:** Auto sends up to the first 4,000 characters of each new user
-message to OpenRouter's Jev Decisions API. Budget model inference sends the
-full conversation to OpenRouter; subscription inference sends it to the
-ChatGPT Codex backend. Do not choose Auto for confidential prompts. OpenRouter
-credits are checked before paid inference, but this is not a spending cap.
-The proxy identifies a conversation by its first user message unless clients
-supply `X-Jev-Session`; two conversations with the same opening message could
-share route affinity. Set a distinct session header in generic API clients.
+message to OpenRouter's Jev Decisions API. Do not choose Auto for confidential
+prompts. See `docs/` for the dashboard, porting and subscription-pool notes.
 
-The old `hermes_native.py` / `install_native.py` and OpenCode switchModel plugin
-are legacy experiments; they are no longer installed in the active route.
-## Dashboard
+## Layout
 
-The proxy includes a self-hosted dashboard at `http://127.0.0.1:8766/dashboard` that shows:
+```
+src/jev_router/          the package (single source of truth for behaviour)
+  paths.py               every on-disk location, in one place
+  router.py              Jev decision core (stdlib only)
+  proxy.py               loopback HTTP server, transport per route
+  pool.py                subscription-pool scoring
+  catalog.py             OpenRouter model catalog + benchmarks
+  ledger.py              SQLite usage ledger
+  auth_health.py         credential exhaustion tracking
+  management.py          authenticated dashboard API
+  install.py             provider registration
+  setup_token.py         loopback bearer token
+  cli.py                 jev-router {serve,route,install}
+  data/                  tracked defaults: routes.example.json, dashboard.html
+scripts/                 serve.sh, build_matrix, smoke tests
+tests/                   unit tests (python) + OpenCode plugin test (node)
+deploy/                  LaunchAgent plist template, systemd unit
+integrations/            Hermes provider plugin, OpenCode plugin
+legacy/                  retired native-hook experiments (not installed)
+docs/                    dashboard and operational notes
+var/                     machine state, git-ignored (created on first run)
+```
 
-- **Total model calls** (inferences)
-- **Reported spend** (USD from OpenRouter)
-- **Jev decisions** (routing + model choice)
-- **Tokens processed** (input + output)
-- **Daily cost flow** (last 30 days)
-- **Routed models** by call count
-- **Recent events** (last 100, no prompt text)
+`var/` holds this machine's routing policy and generated artifacts:
 
-The dashboard fetches telemetry from the local SQLite ledger (`~/.hermes/jev-auto-usage.sqlite3`). No prompt content is ever stored; only usage metadata (tokens, cost, provider, model, workload status). The page auto-refreshes every 10 seconds and is styled for dark mode.
+| File | Origin | Committed |
+|---|---|---|
+| `var/routes.json` | copy of `routes.example.json`, then edited | no |
+| `var/capability_matrix.{json,md}` | `scripts/build_matrix.py` | no |
+| `var/dashboard-host.json` | hand-written machine label | no |
 
-**Cost tracking**: For Jev decisions and OpenRouter model inference where the upstream includes a `usage` field with `cost`, the ledger records the cost. Codex/Subscription calls are tracked as tokens but without a dollar cost (since OAuth billing is separate). The ledger's known total is a **lower bound** of actual spend.
+`JEV_ROUTER_VAR_DIR` relocates `var/`; `JEV_ROUTER_CONFIG`,
+`JEV_ROUTER_MATRIX`, `JEV_ROUTER_STATE` and `HERMES_HOME` override the
+individual paths. Every one of them is read in `paths.py`.
 
-The dashboard is static HTML, secure (only loopback, CSP restricts sources), and shows the same data you can retrieve programmatically via `GET /api/stats` as JSON.
+## Development
+
+```bash
+pip install -e '.[dev]'
+pytest                                   # unit tests
+node --test tests/test_plugin.mjs        # OpenCode plugin (needs npm install)
+python scripts/build_matrix.py --no-probe
+```
+
+Two proxy tests import Hermes's own `agent` package to cover real account
+limits; run them inside Hermes's interpreter (`scripts/serve.sh --print-python`)
+with `~/.hermes/hermes-agent` on `PYTHONPATH`.

@@ -1,0 +1,78 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { api, ApiError } from './client'
+
+describe('api client', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('parses a successful JSON response', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ totals: { calls: 3 } }),
+      }),
+    )
+    const result = await api.stats()
+    expect(result).toEqual({ totals: { calls: 3 } })
+  })
+
+  it('throws ApiError with the server message on a 401', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 401,
+        json: async () => ({ error: { message: 'Sign in with local proxy token' } }),
+      }),
+    )
+    await expect(api.config()).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 401,
+      message: 'Sign in with local proxy token',
+    })
+  })
+
+  it('falls back to a generic message when the error body has no message', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 500,
+        json: async () => ({}),
+      }),
+    )
+    await expect(api.integrationsStatus()).rejects.toMatchObject({ status: 500 })
+  })
+
+  it('wraps a network failure as a status-0 ApiError', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')))
+    const error = await api.stats().catch((e) => e)
+    expect(error).toBeInstanceOf(ApiError)
+    expect(error.status).toBe(0)
+  })
+
+  it('posts the session token as a JSON body', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) })
+    vi.stubGlobal('fetch', fetchMock)
+    await api.session('secret-token')
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/session',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ token: 'secret-token' }),
+      }),
+    )
+  })
+
+  it('never sends a body on GET-style reads', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) })
+    vi.stubGlobal('fetch', fetchMock)
+    await api.stats()
+    const [, init] = fetchMock.mock.calls[0]
+    expect(init.method).toBe('GET')
+    expect(init.body).toBeUndefined()
+  })
+})

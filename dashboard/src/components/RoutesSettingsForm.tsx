@@ -1,0 +1,333 @@
+import { useEffect, useState } from 'react'
+import type { FormEvent } from 'react'
+import { api, ApiError } from '../api/client'
+import type { RouteCandidate, RouteValue, RouterConfig, RoutedProvider } from '../api/types'
+
+interface RoutesSettingsFormProps {
+  config: RouterConfig | null
+  onSaved: (config: RouterConfig) => void
+  onDirtyChange: (dirty: boolean) => void
+}
+
+const PROVIDERS: RoutedProvider[] = ['openrouter', 'openai-codex', 'anthropic', 'opencode-console', 'opencode-go']
+const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$/
+
+interface RouteEditState {
+  isArray: boolean
+  candidates: RouteCandidate[]
+}
+
+interface FormState {
+  decisionModel: string
+  premiumEnabled: boolean
+  allowDelegation: boolean
+  minConfidence: string
+  minBalance: string
+  routes: Record<string, RouteEditState>
+}
+
+function toEditState(routes: Record<string, RouteValue>): Record<string, RouteEditState> {
+  const result: Record<string, RouteEditState> = {}
+  for (const [name, value] of Object.entries(routes)) {
+    const isArray = Array.isArray(value)
+    result[name] = { isArray, candidates: isArray ? [...value] : [value] }
+  }
+  return result
+}
+
+function fromConfig(config: RouterConfig): FormState {
+  return {
+    decisionModel: config.decision_model,
+    premiumEnabled: config.premium_enabled,
+    allowDelegation: config.allow_delegation ?? false,
+    minConfidence: String(config.min_confidence),
+    minBalance: String(config.minimum_openrouter_balance_usd),
+    routes: toEditState(config.routes),
+  }
+}
+
+type FieldErrors = Record<string, string>
+
+function validate(form: FormState): FieldErrors {
+  const errors: FieldErrors = {}
+  if (!MODEL_RE.test(form.decisionModel)) {
+    errors.decisionModel = 'Use letters, numbers, and . _ : / + - only.'
+  }
+  const confidence = Number(form.minConfidence)
+  if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+    errors.minConfidence = 'Enter a number between 0 and 1.'
+  }
+  const balance = Number(form.minBalance)
+  if (!Number.isFinite(balance) || balance < 0) {
+    errors.minBalance = 'Enter a number of 0 or more.'
+  }
+  for (const [name, route] of Object.entries(form.routes)) {
+    if (route.isArray && route.candidates.length === 0) {
+      errors[`route.${name}`] = 'At least one candidate is required.'
+    }
+    route.candidates.forEach((candidate, i) => {
+      const key = `route.${name}.${i}`
+      if (!MODEL_RE.test(candidate.model)) {
+        errors[key] = 'Use letters, numbers, and . _ : / + - only.'
+      } else if (candidate.provider === 'openrouter' && !candidate.model.includes('/')) {
+        errors[key] = 'OpenRouter models need a vendor/model form.'
+      }
+    })
+  }
+  return errors
+}
+
+/** Settings editor for routing + policy. Validates inline before it ever reaches the server. */
+export function RoutesSettingsForm({ config, onSaved, onDirtyChange }: RoutesSettingsFormProps) {
+  const [form, setForm] = useState<FormState | null>(config ? fromConfig(config) : null)
+  const [errors, setErrors] = useState<FieldErrors>({})
+  const [saving, setSaving] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
+  const [dirty, setDirty] = useState(false)
+
+  useEffect(() => {
+    if (config && !dirty) {
+      setForm(fromConfig(config))
+    }
+  }, [config, dirty])
+
+  const markDirty = () => {
+    setDirty(true)
+    onDirtyChange(true)
+  }
+
+  const update = (patch: Partial<FormState>) => {
+    setForm((prev) => (prev ? { ...prev, ...patch } : prev))
+    markDirty()
+  }
+
+  const updateCandidate = (routeName: string, index: number, patch: Partial<RouteCandidate>) => {
+    setForm((prev) => {
+      if (!prev) return prev
+      const route = prev.routes[routeName]
+      const candidates = route.candidates.map((c, i) => (i === index ? { ...c, ...patch } : c))
+      return { ...prev, routes: { ...prev.routes, [routeName]: { ...route, candidates } } }
+    })
+    markDirty()
+  }
+
+  const addCandidate = (routeName: string) => {
+    setForm((prev) => {
+      if (!prev) return prev
+      const route = prev.routes[routeName]
+      const candidates = [...route.candidates, { provider: 'openrouter' as RoutedProvider, model: '' }]
+      return { ...prev, routes: { ...prev.routes, [routeName]: { ...route, candidates } } }
+    })
+    markDirty()
+  }
+
+  const removeCandidate = (routeName: string, index: number) => {
+    setForm((prev) => {
+      if (!prev) return prev
+      const route = prev.routes[routeName]
+      const candidates = route.candidates.filter((_, i) => i !== index)
+      return { ...prev, routes: { ...prev.routes, [routeName]: { ...route, candidates } } }
+    })
+    markDirty()
+  }
+
+  const reload = () => {
+    if (config) setForm(fromConfig(config))
+    setDirty(false)
+    onDirtyChange(false)
+    setMessage('Reloaded saved configuration.')
+  }
+
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!form) return
+    const fieldErrors = validate(form)
+    setErrors(fieldErrors)
+    if (Object.keys(fieldErrors).length > 0) {
+      setMessage('Fix the highlighted fields before saving.')
+      return
+    }
+    setSaving(true)
+    setMessage(null)
+    try {
+      const routes: Record<string, RouteValue> = {}
+      for (const [name, route] of Object.entries(form.routes)) {
+        routes[name] = route.isArray ? route.candidates : route.candidates[0]
+      }
+      const result = await api.updateConfig({
+        routes,
+        decision_model: form.decisionModel,
+        premium_enabled: form.premiumEnabled,
+        allow_delegation: form.allowDelegation,
+        min_confidence: Number(form.minConfidence),
+        minimum_openrouter_balance_usd: Number(form.minBalance),
+      })
+      onSaved(result.config)
+      setDirty(false)
+      onDirtyChange(false)
+      setMessage('Routes saved and the shared config and session cache were refreshed.')
+    } catch (err) {
+      setMessage(err instanceof ApiError ? err.message : 'Save failed')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (!form) {
+    return <p className="empty-state">Sign in to edit routes and policy.</p>
+  }
+
+  return (
+    <form
+      className="panel routes-form"
+      onSubmit={handleSubmit}
+      aria-label="Routes and policy settings"
+      noValidate
+    >
+      <h3>Routes</h3>
+      <div className="field">
+        <label htmlFor="decision-model">Jev decision model</label>
+        <input
+          id="decision-model"
+          value={form.decisionModel}
+          onChange={(e) => update({ decisionModel: e.target.value })}
+          aria-invalid={errors.decisionModel ? true : undefined}
+          aria-describedby={errors.decisionModel ? 'decision-model-error' : undefined}
+        />
+        {errors.decisionModel ? (
+          <p id="decision-model-error" role="alert" className="form-error">
+            {errors.decisionModel}
+          </p>
+        ) : null}
+      </div>
+
+      <label className="field-checkbox">
+        <input
+          type="checkbox"
+          checked={form.premiumEnabled}
+          onChange={(e) => update({ premiumEnabled: e.target.checked })}
+        />
+        Allow premium spending
+      </label>
+      <label className="field-checkbox">
+        <input
+          type="checkbox"
+          checked={form.allowDelegation}
+          onChange={(e) => update({ allowDelegation: e.target.checked })}
+        />
+        Allow delegation
+      </label>
+
+      <div className="field">
+        <label htmlFor="min-confidence">Minimum confidence (0–1)</label>
+        <input
+          id="min-confidence"
+          type="number"
+          min={0}
+          max={1}
+          step={0.01}
+          value={form.minConfidence}
+          onChange={(e) => update({ minConfidence: e.target.value })}
+          aria-invalid={errors.minConfidence ? true : undefined}
+          aria-describedby={errors.minConfidence ? 'min-confidence-error' : undefined}
+        />
+        {errors.minConfidence ? (
+          <p id="min-confidence-error" role="alert" className="form-error">
+            {errors.minConfidence}
+          </p>
+        ) : null}
+      </div>
+
+      <div className="field">
+        <label htmlFor="min-balance">Minimum OpenRouter balance (USD)</label>
+        <input
+          id="min-balance"
+          type="number"
+          min={0}
+          step={0.01}
+          value={form.minBalance}
+          onChange={(e) => update({ minBalance: e.target.value })}
+          aria-invalid={errors.minBalance ? true : undefined}
+          aria-describedby={errors.minBalance ? 'min-balance-error' : undefined}
+        />
+        {errors.minBalance ? (
+          <p id="min-balance-error" role="alert" className="form-error">
+            {errors.minBalance}
+          </p>
+        ) : null}
+      </div>
+
+      {Object.entries(form.routes).map(([name, route]) => (
+        <fieldset key={name} className="route-group">
+          <legend>{name}</legend>
+          {errors[`route.${name}`] ? (
+            <p role="alert" className="form-error">
+              {errors[`route.${name}`]}
+            </p>
+          ) : null}
+          {route.candidates.map((candidate, i) => {
+            const errorKey = `route.${name}.${i}`
+            return (
+              <div className="route-candidate" key={i}>
+                <label className="field-inline">
+                  <span>Provider</span>
+                  <select
+                    aria-label={`${name} provider ${i + 1}`}
+                    value={candidate.provider}
+                    onChange={(e) => updateCandidate(name, i, { provider: e.target.value as RoutedProvider })}
+                  >
+                    {PROVIDERS.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field-inline">
+                  <span>Fallback model</span>
+                  <input
+                    aria-label={`${name} fallback model ${i + 1}`}
+                    value={candidate.model}
+                    onChange={(e) => updateCandidate(name, i, { model: e.target.value })}
+                    aria-invalid={errors[errorKey] ? true : undefined}
+                  />
+                </label>
+                {candidate.credential ? <span className="pill">cred: {candidate.credential}</span> : null}
+                {route.isArray && route.candidates.length > 1 ? (
+                  <button type="button" onClick={() => removeCandidate(name, i)} aria-label={`Remove ${name} candidate ${i + 1}`}>
+                    Remove
+                  </button>
+                ) : null}
+                {errors[errorKey] ? (
+                  <p role="alert" className="form-error">
+                    {errors[errorKey]}
+                  </p>
+                ) : null}
+              </div>
+            )
+          })}
+          {route.isArray ? (
+            <button type="button" onClick={() => addCandidate(name)}>
+              Add fallback candidate
+            </button>
+          ) : null}
+        </fieldset>
+      ))}
+
+      <p className="text-muted">
+        The model field is a fallback; Jev can still choose a different eligible live-catalog model. A route name
+        is not a payment type.
+      </p>
+
+      <div className="button-row">
+        <button type="submit" disabled={saving}>
+          {saving ? 'Saving…' : 'Save'}
+        </button>
+        <button type="button" onClick={reload} disabled={saving}>
+          Reload saved
+        </button>
+      </div>
+      {message ? <p role="status">{message}</p> : null}
+    </form>
+  )
+}

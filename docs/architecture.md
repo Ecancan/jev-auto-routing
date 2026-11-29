@@ -1,79 +1,65 @@
-# Layout and conventions
+# Architecture and request flow
 
-## Why `src/`
+The checked-in example enables `subscription_pool`. A client's visible model remains `auto`; the selected upstream provider/model can differ for each request. The routing decision backend is configurable, so this diagram shows the shipped default rather than a universal provider guarantee.
 
-A flat checkout put fifteen modules, eight test files and three shell scripts
-in one directory, and every module found its data with
-`Path(__file__).with_name(...)`. That coupled code to the checkout location and
-made `routes.json`, `capability_matrix.json` and `dashboard.html` impossible to
-tell apart: some were tracked, some were machine state, and all three looked
-identical on disk.
+```mermaid
+flowchart LR
+    subgraph Client["Client on the same machine"]
+        H["Hermes / MarsAgent<br/>provider jev-auto, model auto"]
+        O["OpenCode<br/>jev-auto/auto"]
+    end
 
-The current layout separates three things that change for different reasons:
+    H -->|"OpenAI Chat Completions + local bearer token"| P
+    O -->|"OpenAI Chat Completions + local bearer token"| P
 
-| Kind | Lives in | Tracked | Example |
-|---|---|---|---|
-| Behaviour | `src/jev_router/` | yes | `router.py`, `proxy.py` |
-| Shipped defaults | `src/jev_router/data/` | yes | `routes.example.json` |
-| Machine state | `var/`, `$HERMES_HOME`, `~/.config/jev-router` | no | `routes.json`, ledger |
-| One-off operations | `scripts/` | yes | `build_matrix.py`, `serve.sh` |
-| Verification | `tests/` | yes | `test_proxy.py` |
-| Host wiring | `deploy/` | yes | plist template, systemd unit |
+    subgraph Router["Jev Auto · 127.0.0.1:8766"]
+        P["HTTP proxy<br/>authenticate request"]
+        D["Decision backends<br/>Jev classification"]
+        C["Candidate pool<br/>capability matrix · account limits ·<br/>usage share · credential health"]
+        S["Select validated upstream model"]
+        F["Upstream transport / failover"]
+        L["Local usage ledger and auth health"]
+        P --> D --> C --> S --> F
+        F --> L
+    end
 
-`src/` (not the repo root) means `import jev_router` only resolves when the
-package is installed or `PYTHONPATH=src` is set. Tests can no longer pass by
-accident because the working directory happened to be the source directory;
-`conftest.py` sets the path explicitly.
+    D -->|"First 4,000 chars of a new user message<br/>plus routing questions"| J["OpenRouter Jev Decisions API<br/>or configured fallback backend"]
+    J --> D
+    F --> U["Selected upstream provider<br/>subscription · OpenRouter budget ·<br/>explicitly enabled premium"]
+    U --> F -->|"Chat Completions response<br/>visible model remains auto"| P
+    P --> H
+    P --> O
 
-## Import direction
-
+    R["var/routes.json<br/>machine policy (not committed)"] -.-> D
+    R -.-> C
+    M["var/capability_matrix.json<br/>generated locally"] -.-> C
+    A["Hermes-managed upstream auth<br/>secrets stay outside the repo"] -.-> F
 ```
-cli -> proxy, router, install
-proxy -> router, pool, catalog, ledger, auth_health, management, paths
-management -> catalog, paths
-router -> auth_health, paths
-pool, catalog, ledger, auth_health -> paths (stdlib only otherwise)
-paths -> (nothing)
+
+## Installation flow
+
+```mermaid
+flowchart TD
+    A["Clone repository"] --> B["Create venv and install package"]
+    B --> C["Run unit tests"]
+    C --> D["Authenticate required upstream providers"]
+    D --> E["Review routes policy<br/>keep premium disabled unless explicitly allowed"]
+    E --> F["Register Hermes/OpenCode integration"]
+    F --> G["Start scripts/serve.sh or configured supervisor"]
+    G --> H{"Health and models endpoints respond?"}
+    H -->|"No"| T["Inspect listener, port, policy, and logs<br/>without exposing credentials"]
+    T --> G
+    H -->|"Yes"| I{"Real jev-auto/auto completion succeeds?"}
+    I -->|"No"| U["Check upstream auth, model matrix,<br/>decision backend, quota, and failover"]
+    U --> G
+    I -->|"Yes"| V["Select hermes-auto in Hermes<br/>or jev-auto/auto in OpenCode"]
+    V --> W["Installation verified<br/>default model changed only by explicit selection"]
 ```
 
-`paths.py` is a leaf: no module may import it circularly, and no other module
-may call `Path(__file__)` or `Path.home()` directly. Adding a new file
-location means adding one function there, so relocating the install or a test
-sandbox is a single change.
+## Configuration boundaries
 
-Relative imports (`from . import router`) keep the package self-contained and
-make a stale top-level `router` module impossible to import by mistake.
-
-## Configuration resolution order
-
-1. Explicit CLI argument (`--config`, `--state`).
-2. Environment override: `JEV_ROUTER_CONFIG`, `JEV_ROUTER_MATRIX`,
-   `JEV_ROUTER_STATE`, `JEV_ROUTER_VAR_DIR`, `HERMES_HOME`.
-3. `var/<name>` for machine files, `src/jev_router/data/<name>` for shipped
-   defaults, `$HERMES_HOME` / `~/.config/jev-router` for per-user state.
-
-A fresh checkout has no `var/`, so `router.read_config()` falls back to
-`data/routes.example.json` and serving still starts. `install` and
-`scripts/build_matrix.py` create `var/` on demand.
-
-## Adding a module
-
-- Put it in `src/jev_router/`, import siblings relatively.
-- Take every path from `paths.py`; never build one from `__file__`.
-- Keep the runtime stdlib-only. Hermes's dependency closure is available at
-  runtime through `serve.sh`, but the package must import without it (the unit
-  suite runs with a bare interpreter).
-- Add the test under `tests/` as `test_<module>.py`; it will be discovered by
-  `pytest` and `python -m unittest discover -s tests -t .`.
-
-## Deploy targets
-
-`scripts/serve.sh` is layout-agnostic: it puts `src/` on `PYTHONPATH` for a
-checkout and does nothing for a site-packages install. Both deploy units call
-it, so a restructure never needs a plist/systemd edit:
-
-- macOS: `deploy/com.local.jev-auto.plist.template` -> `deploy/activate-launchagent.sh`
-- Linux: `deploy/jev-proxy.service` -> `systemctl --user enable --now jev-proxy`
-
-`WorkingDirectory` stays the install root (`~/jev-router`); only the script
-path gained the `scripts/` segment.
+- `src/jev_router/data/routes.example.json` is the tracked default policy.
+- `var/routes.json` is machine policy and is ignored by Git. If absent, the shipped example is read.
+- `var/capability_matrix.json` is generated locally. The default pool requires it for model ranking; do not treat a checked-in example as machine-specific benchmark evidence.
+- The proxy token lives in `$HERMES_HOME/jev-auto-token`. Upstream OAuth and API credentials remain in their provider-managed stores.
+- Routing recommendations about delegation (`direct`, `single`, `parallel`) do not themselves spawn agents. The client harness controls delegation.

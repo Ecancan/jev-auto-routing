@@ -9,6 +9,9 @@ unless `premium_enabled` is explicitly enabled.
 
 ## Install
 
+**AI agents:** follow [AGENTS.md](AGENTS.md) for a safe, reproducible installation and verification checklist. See [docs/architecture.md](docs/architecture.md) for Mermaid installation and request-flow diagrams.
+
+
 Requires Python 3.9+ and — for the subscription route — a machine with Hermes
 installed (`hermes auth add openai-codex`). Put `OPENROUTER_API_KEY` in that
 machine's `$HERMES_HOME/.env`, never in the repo.
@@ -18,7 +21,8 @@ git clone https://github.com/Ecancan/jev-auto-routing.git
 cd jev-auto-routing
 
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e .                # or: pip install -e '.[dev]' for tests
+python -m pip install --upgrade pip
+python -m pip install -e .                # or: pip install -e '.[dev]' for tests
 
 jev-router install --hermes --opencode   # either flag or both
 jev-router                               # loopback 127.0.0.1:8766

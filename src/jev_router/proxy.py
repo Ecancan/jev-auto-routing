@@ -16,6 +16,7 @@ from pathlib import Path
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -33,6 +34,29 @@ QUOTA_STATUS_CODES = {401, 402, 403, 429}
 # Hermes reaches OpenCode Go either through the OpenCode Console plugin (OAuth) or the built-in
 # opencode-go provider (API key); both front the same gateway and need x-opencode-session.
 OPENCODE_PROVIDERS = frozenset({"opencode-console", "opencode-go"})
+
+# Static serving for the React dashboard build (`dashboard_dir()`). Only these
+# extensions are ever sent back; anything else under /dashboard/ 404s, same as
+# a traversal attempt or a path outside the build directory.
+DASHBOARD_MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".png": "image/png",
+    ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json",
+}
+# The legacy single-file dashboard has inline <script>/<style> blocks, so it
+# keeps the looser policy it always shipped with. The React build is pure
+# external files, so script-src drops 'unsafe-inline' entirely.
+LEGACY_DASHBOARD_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+REACT_DASHBOARD_CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                       "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+                       "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 
 def _status_code(exc):
@@ -427,23 +451,69 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_dashboard_file(self, path, mime, cache_control, csp):
+        """Common response path for every file under /dashboard, legacy or React."""
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Security-Policy", csp)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def serve_dashboard_index(self):
+        """`index.html` is never cached (it names the current hashed asset
+        filenames), and gets the tightened CSP only when the React build is
+        actually present; otherwise fall back to the legacy single file."""
+        index = paths.dashboard_index()
+        if index.is_file():
+            return self.send_dashboard_file(index, "text/html; charset=utf-8", "no-store", REACT_DASHBOARD_CSP)
+        legacy = paths.dashboard_html()
+        if legacy.is_file():
+            return self.send_dashboard_file(legacy, "text/html; charset=utf-8", "no-store", LEGACY_DASHBOARD_CSP)
+        return self.send_json(404, {"error": {"message": "dashboard not installed"}})
+
+    def serve_dashboard_asset(self, rel_path):
+        """Serve a file from the React build directory, e.g. /dashboard/assets/<hash>.js
+        or /dashboard/favicon.svg. Rejects traversal, symlink escapes and any
+        extension outside the allowlist; 404s (never 403) so a prober learns
+        nothing about what exists. Without a React build there is nothing to
+        serve here -- the legacy dashboard is one inline file with no sub-paths."""
+        if not paths.dashboard_index().is_file():
+            return self.send_json(404, {"error": {"message": "not found"}})
+        decoded = urllib.parse.unquote(rel_path)
+        if not decoded or decoded.startswith("/") or ".." in decoded.split("/"):
+            return self.send_json(404, {"error": {"message": "not found"}})
+        base = paths.dashboard_dir().resolve()
+        candidate = (base / decoded).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError:
+            return self.send_json(404, {"error": {"message": "not found"}})
+        if not candidate.is_file():
+            return self.send_json(404, {"error": {"message": "not found"}})
+        mime = DASHBOARD_MIME_TYPES.get(candidate.suffix.lower())
+        if mime is None:
+            return self.send_json(404, {"error": {"message": "not found"}})
+        # Vite-hashed bundles under assets/ are immutable by construction (a
+        # content change gets a new filename); everything else (index.html's
+        # sibling favicon, any future manifest) gets a short, revalidated TTL.
+        hashed = "assets" in candidate.relative_to(base).parts
+        cache_control = "public, max-age=31536000, immutable" if hashed else "public, max-age=3600"
+        self.send_dashboard_file(candidate, mime, cache_control, REACT_DASHBOARD_CSP)
+
     def do_GET(self):
         if not management.local_request(self):
             return self.send_json(403, {"error": {"message": "loopback host required"}})
         if self.path.startswith("/api/") and management.get(self):
             return
         if self.path == "/dashboard":
-            data = paths.dashboard_html().read_bytes()
-            self.send_response(200)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return
+            return self.serve_dashboard_index()
+        if self.path.startswith("/dashboard/"):
+            return self.serve_dashboard_asset(self.path[len("/dashboard/"):])
         if self.path == "/api/stats":
             import socket
             stats = ledger.snapshot()

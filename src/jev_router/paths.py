@@ -63,7 +63,18 @@ def routes_example() -> Path:
 
 
 def dashboard_html() -> Path:
+    """Legacy single-file dashboard, kept as the fallback when the React
+    build (``dashboard_dir()``) has not been built/shipped."""
     return data_dir() / "dashboard.html"
+
+
+def dashboard_dir() -> Path:
+    """React dashboard build output: ``index.html`` plus hashed ``assets/``."""
+    return data_dir() / "dashboard"
+
+
+def dashboard_index() -> Path:
+    return dashboard_dir() / "index.html"
 
 
 def dashboard_host() -> Path:

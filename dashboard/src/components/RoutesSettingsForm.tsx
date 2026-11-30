@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { api, ApiError } from '../api/client'
 import type { RouteCandidate, RouteValue, RouterConfig, RoutedProvider } from '../api/types'
@@ -84,12 +84,19 @@ export function RoutesSettingsForm({ config, onSaved, onDirtyChange }: RoutesSet
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [dirty, setDirty] = useState(false)
-
-  useEffect(() => {
+  // Resync the form from a changed `config` prop (the 30s poll) as long as
+  // the operator isn't mid-edit. This is React's documented "adjust state
+  // when a prop changes" pattern: a plain conditional `setState` call during
+  // render, guarded by tracking the previous prop value, rather than an
+  // effect -- an effect here would commit the stale form first and only
+  // then re-render with the synced one, doing the work twice.
+  const [prevConfig, setPrevConfig] = useState(config)
+  if (config !== prevConfig) {
+    setPrevConfig(config)
     if (config && !dirty) {
       setForm(fromConfig(config))
     }
-  }, [config, dirty])
+  }
 
   const markDirty = () => {
     setDirty(true)

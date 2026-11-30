@@ -1,7 +1,9 @@
-/// <reference types="vitest/config" />
 import react from '@vitejs/plugin-react'
-import { defineConfig } from 'vite'
-import { configDefaults } from 'vitest/config'
+// `vitest/config` re-exports Vite's `defineConfig` already merged with the
+// `test` field's types, so this one import replaces both the separate
+// `vite` import and the `/// <reference types="vitest/config" />` triple
+// slash directive oxlint flags.
+import { configDefaults, defineConfig } from 'vitest/config'
 
 // https://vite.dev/config/
 // Build output lands directly in the Python package so the published wheel

@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import type { DailyRow } from '../api/types'
 import { formatDayLabel, formatUsd, isoDay } from '../lib/format'
 
@@ -20,9 +20,14 @@ const PAD_BOTTOM = 4
  * excluded from the series.
  */
 export function SpendChart({ daily, days = 30 }: SpendChartProps) {
+  // Reading the current date is an impure call: a `useState` lazy initializer
+  // runs exactly once (on mount), so "today" stays fixed for the component's
+  // lifetime instead of silently drifting if a later render happens to cross
+  // midnight mid-session. A fresh mount (e.g. a page reload) picks up the
+  // real current day again.
+  const [today] = useState(() => new Date())
   const series = useMemo(() => {
     const byDay = new Map(daily.map((row) => [row.day, row.known_cost]))
-    const today = new Date()
     const start = new Date(today)
     start.setDate(start.getDate() - (days - 1))
     const points: { day: string; cost: number }[] = []
@@ -33,7 +38,7 @@ export function SpendChart({ daily, days = 30 }: SpendChartProps) {
       points.push({ day: key, cost: Number(byDay.get(key) || 0) })
     }
     return points
-  }, [daily, days])
+  }, [daily, days, today])
 
   const peak = Math.max(...series.map((p) => p.cost), 0)
   const total = series.reduce((sum, p) => sum + p.cost, 0)

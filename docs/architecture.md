@@ -56,6 +56,32 @@ flowchart TD
     V --> W["Installation verified<br/>default model changed only by explicit selection"]
 ```
 
+## Dashboard serving
+
+The dashboard is a separate React + TypeScript + Vite project in `dashboard/`
+whose build output is committed into the package, so a plain `pip install -e .`
+never needs Node at runtime. The proxy serves it directly, falling back to the
+legacy single-file dashboard when the build is absent.
+
+```mermaid
+flowchart TD
+    Dev["dashboard/ source<br/>React + TypeScript + Vite"] -->|"npm run build"| Build["src/jev_router/data/dashboard/<br/>index.html + hashed assets/ (committed)"]
+    Build -->|"pyproject.toml package-data"| Wheel["Installed jev_router package<br/>(no Node at runtime)"]
+
+    Req["GET /dashboard or /dashboard/assets/*"] --> Chk{"Build dir present?"}
+    Chk -->|"yes"| React["Serve React index.html / asset<br/>script-src 'self', no unsafe-inline<br/>index: no-store · assets: immutable"]
+    Chk -->|"no"| Legacy["Serve legacy data/dashboard.html<br/>looser CSP for its inline script/style"]
+    React --> Guard["Loopback Host check · foreign-Origin reject<br/>path-traversal/extension allowlist · nosniff · frame-ancestors none"]
+    Legacy --> Guard
+    Guard --> Resp["200 response, or 404<br/>(never 403 — a prober learns nothing)"]
+
+    UI["Dashboard UI"] -->|"bearer token once"| Sess["POST /api/session -> HttpOnly cookie"]
+    Sess --> API["/api/config · /api/stats · /api/integrations/*"]
+    API --> Mgmt["management.py<br/>authenticated route/ledger/integration reads+writes"]
+```
+
+Detail and the full `/api/*` contract: [docs/README-dashboard.md](README-dashboard.md).
+
 ## Configuration boundaries
 
 - `src/jev_router/data/routes.example.json` is the tracked default policy.

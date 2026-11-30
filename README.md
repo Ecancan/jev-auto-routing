@@ -60,7 +60,9 @@ src/jev_router/          the package (single source of truth for behaviour)
   install.py             provider registration
   setup_token.py         loopback bearer token
   cli.py                 jev-router {serve,route,install}
-  data/                  tracked defaults: routes.example.json, dashboard.html
+  data/                  tracked defaults: routes.example.json, dashboard.html (legacy fallback)
+  data/dashboard/         committed React dashboard build (index.html + hashed assets)
+dashboard/               React + TypeScript + Vite source for the dashboard (own package.json, not a runtime dependency)
 scripts/                 serve.sh, build_matrix, smoke tests
 tests/                   unit tests (python) + OpenCode plugin test (node)
 deploy/                  LaunchAgent plist template, systemd unit
@@ -94,3 +96,21 @@ python scripts/build_matrix.py --no-probe
 Two proxy tests import Hermes's own `agent` package to cover real account
 limits; run them inside Hermes's interpreter (`scripts/serve.sh --print-python`)
 with `~/.hermes/hermes-agent` on `PYTHONPATH`.
+
+### Dashboard (React + TypeScript + Vite)
+
+The dashboard UI lives in `dashboard/`, a separate frontend project — it is
+never a runtime dependency of the Python package, only its *build output* is.
+
+```bash
+cd dashboard
+npm ci
+npm run typecheck && npm run lint && npm test && npm run build
+npm run test:e2e        # Playwright, starts its own isolated server
+```
+
+`npm run build` writes `index.html` and hashed `assets/` straight into
+`src/jev_router/data/dashboard/`; commit that output with the source change,
+since `pip install -e .` ships it via `package-data` and never runs Node. See
+[docs/README-dashboard.md](docs/README-dashboard.md) for the full command
+reference, the serving/fallback behavior, and the API contract.

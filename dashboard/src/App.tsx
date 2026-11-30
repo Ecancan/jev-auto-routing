@@ -9,6 +9,8 @@ import { ModelBreakdownTable } from './components/ModelBreakdownTable'
 import { RoutesSettingsForm } from './components/RoutesSettingsForm'
 import { SpendChart } from './components/SpendChart'
 import { StatusDot } from './components/StatusDot'
+import { Tabs } from './components/Tabs'
+import type { TabDef } from './components/Tabs'
 import { api } from './api/client'
 import type { IntegrationsStatus, RouterConfig, StatsResponse } from './api/types'
 import { usePolling } from './state/usePolling'
@@ -16,11 +18,14 @@ import { useSession } from './state/useSession'
 import { formatClock, formatNumber, formatUsd } from './lib/format'
 
 const STATS_INTERVAL_MS = 30_000
+const TAB_IDS = ['overview', 'activity', 'integrations', 'settings'] as const
+type TabId = (typeof TAB_IDS)[number]
 
 export default function App() {
   const session = useSession()
   const [settingsDirty, setSettingsDirty] = useState(false)
   const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null)
+  const [activeTab, setActiveTab] = useState<TabId>('overview')
 
   const fetchStats = useCallback(async () => {
     const data = await api.stats()
@@ -58,6 +63,98 @@ export default function App() {
 
   const totals = stats.data?.totals
   const live = !stats.error && stats.data !== null
+
+  const overviewTab = (
+    <>
+      {stats.loading ? (
+        <p className="empty-state" role="status">
+          Loading statistics…
+        </p>
+      ) : stats.error ? (
+        <p role="alert" className="form-error">
+          {stats.error}
+        </p>
+      ) : (
+        <>
+          <section className="metrics-grid" aria-label="Totals">
+            <MetricCard label="Model calls" value={formatNumber(totals?.calls)} sub="All time" />
+            <MetricCard
+              label="Reported spend"
+              value={formatUsd(totals?.known_cost)}
+              sub="USD · sum of known costs, a lower bound"
+              accent
+            />
+            <MetricCard label="Jev decisions" value={formatNumber(totals?.decisions)} sub="Routing + model selection" />
+            <MetricCard
+              label="Tokens processed"
+              value={formatNumber((totals?.input_tokens ?? 0) + (totals?.output_tokens ?? 0))}
+              sub={`${formatNumber(totals?.input_tokens)} in / ${formatNumber(totals?.output_tokens)} out`}
+            />
+          </section>
+
+          <section className="section-split">
+            <div className="panel">
+              <div className="section-head">
+                <h2>Spend over time</h2>
+                <span className="text-muted">Last 30 days · reported USD</span>
+              </div>
+              <SpendChart daily={stats.data?.daily ?? []} />
+            </div>
+            <div className="panel">
+              <div className="section-head">
+                <h2>Routed models</h2>
+                <span className="text-muted">By call count</span>
+              </div>
+              <ModelBreakdownTable models={stats.data?.models ?? []} />
+            </div>
+          </section>
+        </>
+      )}
+    </>
+  )
+
+  const activityTab = stats.loading ? (
+    <p className="empty-state" role="status">
+      Loading statistics…
+    </p>
+  ) : stats.error ? (
+    <p role="alert" className="form-error">
+      {stats.error}
+    </p>
+  ) : (
+    <section className="panel">
+      <div className="section-head">
+        <h2>Activity log</h2>
+        <span className="text-muted">Last 100 events · content is never stored</span>
+      </div>
+      <ActivityLogTable events={stats.data?.recent ?? []} />
+    </section>
+  )
+
+  const integrationsTab = authenticated ? (
+    <IntegrationsPanel integrations={integrations.data} onChanged={async () => { await integrations.refresh() }} />
+  ) : (
+    <p className="empty-state">Sign in to see integration status.</p>
+  )
+
+  const settingsTab = authenticated ? (
+    <RoutesSettingsForm
+      config={config.data}
+      onSaved={() => {
+        void config.refresh()
+      }}
+      onDirtyChange={setSettingsDirty}
+    />
+  ) : (
+    <p className="empty-state">Sign in to edit routes and policy.</p>
+  )
+
+  const tabs: TabDef[] = [
+    { id: 'overview', label: 'Overview', content: overviewTab },
+    { id: 'activity', label: 'Activity', content: activityTab },
+    { id: 'integrations', label: 'Integrations', content: integrationsTab },
+    { id: 'settings', label: 'Settings', content: settingsTab },
+  ]
 
   return (
     <div className="app-shell">
@@ -98,71 +195,7 @@ export default function App() {
           Do not use Auto for confidential prompts.
         </p>
 
-        {stats.loading ? (
-          <p className="empty-state" role="status">
-            Loading statistics…
-          </p>
-        ) : stats.error ? (
-          <p role="alert" className="form-error">
-            {stats.error}
-          </p>
-        ) : (
-          <>
-            <section className="metrics-grid" aria-label="Totals">
-              <MetricCard label="Model calls" value={formatNumber(totals?.calls)} sub="All time" />
-              <MetricCard
-                label="Reported spend"
-                value={formatUsd(totals?.known_cost)}
-                sub="USD · sum of known costs, a lower bound"
-                accent
-              />
-              <MetricCard label="Jev decisions" value={formatNumber(totals?.decisions)} sub="Routing + model selection" />
-              <MetricCard
-                label="Tokens processed"
-                value={formatNumber((totals?.input_tokens ?? 0) + (totals?.output_tokens ?? 0))}
-                sub={`${formatNumber(totals?.input_tokens)} in / ${formatNumber(totals?.output_tokens)} out`}
-              />
-            </section>
-
-            <section className="section-split">
-              <div className="panel">
-                <div className="section-head">
-                  <h2>Spend over time</h2>
-                  <span className="text-muted">Last 30 days · reported USD</span>
-                </div>
-                <SpendChart daily={stats.data?.daily ?? []} />
-              </div>
-              <div className="panel">
-                <div className="section-head">
-                  <h2>Routed models</h2>
-                  <span className="text-muted">By call count</span>
-                </div>
-                <ModelBreakdownTable models={stats.data?.models ?? []} />
-              </div>
-            </section>
-
-            <section className="panel">
-              <div className="section-head">
-                <h2>Activity log</h2>
-                <span className="text-muted">Last 100 events · content is never stored</span>
-              </div>
-              <ActivityLogTable events={stats.data?.recent ?? []} />
-            </section>
-          </>
-        )}
-
-        {authenticated ? (
-          <section className="section-split">
-            <IntegrationsPanel integrations={integrations.data} onChanged={async () => { await integrations.refresh() }} />
-            <RoutesSettingsForm
-              config={config.data}
-              onSaved={() => {
-                void config.refresh()
-              }}
-              onDirtyChange={setSettingsDirty}
-            />
-          </section>
-        ) : null}
+        <Tabs tabs={tabs} active={activeTab} onChange={(id) => setActiveTab(id as TabId)} />
       </main>
 
       <footer className="app-footer">

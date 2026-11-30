@@ -482,6 +482,37 @@ th {
   padding-top: var(--space-4);
 }
 
+.tabs__list {
+  display: flex;
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: var(--space-6);
+  overflow-x: auto;
+}
+.tabs__tab {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: var(--space-3) var(--space-1);
+  margin: 0 var(--space-3) -1px 0;
+  color: var(--text-secondary);
+  font-weight: 500;
+  font-size: 14px;
+  white-space: nowrap;
+  border-bottom: 2px solid transparent;
+}
+.tabs__tab:hover:not(:disabled) {
+  color: var(--text);
+  border-color: transparent;
+}
+.tabs__tab--active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+.tabs > [role='tabpanel'] {
+  outline: none;
+}
+
 @media (max-width: 720px) {
   .app-shell {
     padding: var(--space-5) var(--space-4) var(--space-8);

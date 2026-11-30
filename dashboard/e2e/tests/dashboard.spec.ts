@@ -42,6 +42,10 @@ async function signIn(page: import('@playwright/test').Page) {
   await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible()
 }
 
+async function openTab(page: import('@playwright/test').Page, name: string) {
+  await page.getByRole('tab', { name }).click()
+}
+
 test.describe('dashboard', () => {
   test('overview renders with seeded data, no console/CSP errors', async ({ page }) => {
     const problems = trackPageHealth(page)
@@ -57,6 +61,8 @@ test.describe('dashboard', () => {
 
     await expect(page.getByRole('heading', { name: 'Spend over time' })).toBeVisible()
     await expect(page.getByRole('heading', { name: 'Routed models' })).toBeVisible()
+
+    await openTab(page, 'Activity')
     await expect(page.getByRole('heading', { name: 'Activity log' })).toBeVisible()
     await expect(page.locator('.activity-log table tbody tr').first()).toBeVisible()
 
@@ -79,6 +85,7 @@ test.describe('dashboard', () => {
   test('activity log filter narrows the visible rows', async ({ page }) => {
     await page.goto('/dashboard')
     await expect(page.getByText('Loading statistics…')).toHaveCount(0, { timeout: 10_000 })
+    await openTab(page, 'Activity')
     const rows = page.locator('.activity-log table tbody tr')
     const before = await rows.count()
     expect(before).toBeGreaterThan(0)
@@ -96,6 +103,7 @@ test.describe('dashboard', () => {
     const problems = trackPageHealth(page)
     await page.goto('/dashboard')
     await signIn(page)
+    await openTab(page, 'Settings')
     const modelField = page.getByLabel('Jev decision model')
     await expect(modelField).toBeVisible()
 
@@ -119,6 +127,7 @@ test.describe('dashboard', () => {
     // without a fresh token submission); sign in again and check the save
     // round-tripped through the real server, not just local state.
     await signIn(page)
+    await openTab(page, 'Settings')
     await expect(page.getByLabel('Jev decision model')).toHaveValue(newModel)
 
     assertNoUnexpectedProblems(problems)
@@ -132,10 +141,32 @@ test.describe('dashboard', () => {
     await expect(page.getByRole('button', { name: 'Sign out' })).toHaveCount(0)
   })
 
+  test('tabs switch sections and support arrow-key navigation', async ({ page }) => {
+    await page.goto('/dashboard')
+    await expect(page.getByText('Loading statistics…')).toHaveCount(0, { timeout: 10_000 })
+
+    const overviewTab = page.getByRole('tab', { name: 'Overview' })
+    const activityTab = page.getByRole('tab', { name: 'Activity' })
+    await expect(overviewTab).toHaveAttribute('aria-selected', 'true')
+    await expect(page.getByRole('heading', { name: 'Spend over time' })).toBeVisible()
+
+    await openTab(page, 'Activity')
+    await expect(activityTab).toHaveAttribute('aria-selected', 'true')
+    await expect(overviewTab).toHaveAttribute('aria-selected', 'false')
+    await expect(page.getByRole('heading', { name: 'Spend over time' })).toHaveCount(0)
+
+    // Arrow-key roving tabindex: focus is already on "Activity" after the
+    // click above, so ArrowRight should move to and select "Integrations".
+    await page.keyboard.press('ArrowRight')
+    await expect(page.getByRole('tab', { name: 'Integrations' })).toHaveAttribute('aria-selected', 'true')
+    await expect(page.getByRole('tab', { name: 'Integrations' })).toBeFocused()
+  })
+
   test('full-page screenshot for visual review', async ({ page }, testInfo) => {
     await page.goto('/dashboard')
     await expect(page.getByText('Loading statistics…')).toHaveCount(0, { timeout: 10_000 })
     await signIn(page)
+    await openTab(page, 'Integrations')
     await expect(page.getByRole('heading', { name: 'Integrations' })).toBeVisible()
     const width = testInfo.project.use.viewport?.width ?? 0
     await page.screenshot({ path: path.join(ARTIFACTS_DIR, `dashboard-${width}.png`), fullPage: true })

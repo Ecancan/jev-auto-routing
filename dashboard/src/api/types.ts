@@ -43,7 +43,9 @@ export interface RecentEvent {
   input_tokens: number | null
   output_tokens: number | null
   cost_usd: number | null
-  cost_basis: string
+  // The three literals ledger.record() is ever called with (proxy.py); kept
+  // narrow instead of `string` so a new basis value is caught at compile time.
+  cost_basis: 'reported' | 'unreported' | 'subscription'
   access_mode: AccessMode
 }
 

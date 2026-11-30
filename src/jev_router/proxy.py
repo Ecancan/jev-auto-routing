@@ -51,7 +51,12 @@ DASHBOARD_MIME_TYPES = {
 }
 # The legacy single-file dashboard has inline <script>/<style> blocks, so it
 # keeps the looser policy it always shipped with. The React build is pure
-# external files, so script-src drops 'unsafe-inline' entirely.
+# external files, so script-src drops 'unsafe-inline' entirely. style-src
+# keeps 'unsafe-inline' only because one component (the model-breakdown bar
+# chart) sets a computed `style={{ width }}` attribute at runtime; every
+# other style is an external stylesheet. default-src 'none' already denies
+# object-src/etc. by the CSP fetch-directive fallback, so those aren't
+# repeated here.
 LEGACY_DASHBOARD_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 REACT_DASHBOARD_CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "

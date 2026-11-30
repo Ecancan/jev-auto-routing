@@ -14,7 +14,9 @@ CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts INTEGER NOT NULL,
   session TEXT NOT NULL,
-  kind TEXT NOT NULL,
+  kind TEXT NOT NULL,         -- always 'decision' or 'inference' (proxy.py call
+                              -- sites only); not DB-enforced, mirrored narrowly
+                              -- as a union in dashboard/src/api/types.ts.
   provider TEXT NOT NULL,
   model TEXT NOT NULL,
   workload TEXT NOT NULL,

@@ -466,6 +466,13 @@ th {
   flex: 1;
   min-width: 140px;
 }
+.route-candidate .field-inline input,
+.route-candidate .field-inline select {
+  /* The generic .field-inline rule above sizes compact activity-log filters
+     to their content; a route's provider/model fields sit in a flex:1
+     column instead and must fill it, or long model ids clip mid-word. */
+  width: 100%;
+}
 
 .app-footer {
   margin-top: var(--space-10);

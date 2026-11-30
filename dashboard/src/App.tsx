@@ -31,16 +31,15 @@ export default function App() {
 
   const authenticated = session.status === 'signed_in'
 
-  const fetchConfig = useCallback(async () => {
-    if (!authenticated) return null
-    return api.config()
-  }, [authenticated])
+  // No `authenticated` gate here: that created a stale-closure race where a
+  // refresh forced immediately after sign-in could still read the
+  // pre-sign-in closure and skip the request. The server already gates
+  // these endpoints (401 -> onUnauthorized below), so this hook only needs
+  // to ask and let that handle the unauthenticated case.
+  const fetchConfig = useCallback(async () => api.config(), [])
   const config = usePolling<RouterConfig | null>(fetchConfig, STATS_INTERVAL_MS, settingsDirty, session.markSignedOut)
 
-  const fetchIntegrations = useCallback(async () => {
-    if (!authenticated) return null
-    return api.integrationsStatus()
-  }, [authenticated])
+  const fetchIntegrations = useCallback(async () => api.integrationsStatus(), [])
   const integrations = usePolling<IntegrationsStatus | null>(
     fetchIntegrations,
     STATS_INTERVAL_MS,

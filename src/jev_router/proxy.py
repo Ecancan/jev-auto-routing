@@ -297,7 +297,7 @@ def decision_chat_fn(provider, model, messages):
     return content, usage_dict
 
 
-def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None):
+def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, turn_id=''):
     messages = body["messages"]
     users = [user_text(m) for m in messages if m.get("role") == "user"]
     latest = users[-1] if users else ""
@@ -366,7 +366,8 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None):
     for usage in captured_usage:
         record_event(sid, "decision", "openrouter", cfg["decision_model"], "routing", "complete",
                      decision.get("reason", ""), decision.get("model_reason", ""), decision["route"], usage,
-                     "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported")
+                     "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported",
+                     turn_id=turn_id)
     states[sid] = {"decision": decision, "last_user": latest, "task": state[sid]["task"]}
     return decision
 
@@ -576,14 +577,20 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("model") != "auto" or not isinstance(body.get("messages"), list) or not body["messages"]:
                 return self.send_json(400, {"error": {"message": "model must be auto and messages nonempty"}})
             sid = hashlib.sha256(session_key(body, self.headers).encode()).hexdigest()[:12]
+            # Opaque per-turn correlation id for the evolution/linkage feature (docs/evolution/
+            # feasibility.md): a Hermes caller that opts in sends its own stable turn id (e.g.
+            # derived from the platform_message_id it will persist for the delivered answer) via
+            # X-Jev-Turn; other callers get a locally-generated id so each HTTP call still gets a
+            # distinct, joinable turn_id in the ledger, even without caller support.
+            turn_id = (self.headers.get("X-Jev-Turn", "") or "")[:200] or uuid.uuid4().hex
             if any(not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user", "assistant", "tool", "function") for m in body["messages"]):
                 return self.send_json(400, {"error": {"message": "invalid message structure"}})
             with management.LOCK:
-                decision = choose_route(body, self.headers, self.states, self.cfg, self.key, sid=sid, usage_sink=None)
+                decision = choose_route(body, self.headers, self.states, self.cfg, self.key, sid=sid, usage_sink=None, turn_id=turn_id)
             LOG.info("session=%s workload=%s difficulty=%s route=%s provider=%s model=%s reason=%s model_reason=%s score=%s shares24h=[%s]", sid, decision.get("workload", "general"), decision.get("difficulty", "-"), decision["route"], decision["provider"], decision["model"], decision["reason"], decision.get("model_reason", ""), decision.get("pool_score", "-"), decision.get("pool_shares", ""))
             if decision["provider"] == "openrouter":
-                return self.openrouter(body, decision, sid)
-            payload = self.run_subscription(body, decision, sid)
+                return self.openrouter(body, decision, sid, turn_id)
+            payload = self.run_subscription(body, decision, sid, turn_id)
             if payload is None:  # degraded to openrouter mid-request; it already replied
                 return
             if not body.get("stream"):
@@ -600,7 +607,7 @@ class Handler(BaseHTTPRequestHandler):
 
         self.send_json(404, {"error": {"message": "not found"}})
 
-    def run_subscription(self, body, decision, sid):
+    def run_subscription(self, body, decision, sid, turn_id=''):
         """Execute a subscription-route completion; on a quota/auth failure
         (401/402/403/429) at the moment of the real call -- which `hermes
         auth list` may not know about yet -- mark that exact credential
@@ -621,7 +628,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 record_event(sid, "inference", provider, model, decision.get("workload", "general"), "error",
                              decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
-                             None, "subscription")
+                             None, "subscription", turn_id=turn_id)
                 code = _status_code(exc)
                 tried.add(provider)
                 remaining = [c for c in candidates if c["provider"] not in tried]
@@ -646,14 +653,14 @@ class Handler(BaseHTTPRequestHandler):
                 budget = self.cfg["routes"]["budget"]
                 decision = {**decision, "route": "budget", "provider": budget["provider"],
                             "model": budget["model"], "reason": "all_subscriptions_exhausted"}
-                self.openrouter(body, decision, sid)
+                self.openrouter(body, decision, sid, turn_id)
                 return None
             record_event(sid, "inference", provider, model, decision.get("workload", "general"), "complete",
                          decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
-                         payload["usage"], "subscription")
+                         payload["usage"], "subscription", turn_id=turn_id)
             return payload
 
-    def openrouter(self, body, decision, sid):
+    def openrouter(self, body, decision, sid, turn_id=''):
         model = decision["model"]
         started = False
         usage = None
@@ -692,14 +699,16 @@ class Handler(BaseHTTPRequestHandler):
                 record_event(sid, "inference", decision["provider"], model,
                     decision.get("workload", "general"), "complete",
                     decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
-                    usage, "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported")
+                    usage, "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported",
+                    turn_id=turn_id)
                 if not body.get("stream"):
                     return self.send_json(200, payload)
         except Exception as exc:
             record_event(sid, "inference", decision["provider"], model,
                 decision.get("workload", "general"), "error",
                 decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
-                usage, "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported")
+                usage, "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported",
+                turn_id=turn_id)
             code = exc.code if isinstance(exc, urllib.error.HTTPError) else 502
             LOG.warning("OpenRouter failed (%s)", type(exc).__name__)
             if not started:

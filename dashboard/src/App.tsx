@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react'
 import './App.css'
 import { ActivityLogTable } from './components/ActivityLogTable'
+import { EvolutionPanel } from './components/EvolutionPanel'
 import { IdentityBar } from './components/IdentityBar'
 import { IntegrationsPanel } from './components/IntegrationsPanel'
 import { LoginForm } from './components/LoginForm'
@@ -12,13 +13,13 @@ import { StatusDot } from './components/StatusDot'
 import { Tabs } from './components/Tabs'
 import type { TabDef } from './components/Tabs'
 import { api } from './api/client'
-import type { IntegrationsStatus, RouterConfig, StatsResponse } from './api/types'
+import type { EvolutionResponse, IntegrationsStatus, RouterConfig, StatsResponse } from './api/types'
 import { usePolling } from './state/usePolling'
 import { useSession } from './state/useSession'
 import { formatClock, formatNumber, formatUsd } from './lib/format'
 
 const STATS_INTERVAL_MS = 30_000
-const TAB_IDS = ['overview', 'activity', 'integrations', 'settings'] as const
+const TAB_IDS = ['overview', 'activity', 'evolution', 'integrations', 'settings'] as const
 type TabId = (typeof TAB_IDS)[number]
 
 export default function App() {
@@ -52,9 +53,17 @@ export default function App() {
     session.markSignedOut,
   )
 
+  const fetchEvolution = useCallback(async () => api.evolution(), [])
+  const evolution = usePolling<EvolutionResponse | null>(
+    fetchEvolution,
+    STATS_INTERVAL_MS,
+    false,
+    session.markSignedOut,
+  )
+
   const handleSignIn = async (token: string) => {
     await session.signIn(token)
-    await Promise.all([config.refresh(), integrations.refresh()])
+    await Promise.all([config.refresh(), integrations.refresh(), evolution.refresh()])
   }
 
   const handleSignOut = async () => {
@@ -137,6 +146,20 @@ export default function App() {
     <p className="empty-state">Sign in to see integration status.</p>
   )
 
+  const evolutionTab = !authenticated ? (
+    <p className="empty-state">Sign in to see the model evolution report.</p>
+  ) : evolution.loading ? (
+    <p className="empty-state" role="status">
+      Loading evolution metrics…
+    </p>
+  ) : evolution.error ? (
+    <p role="alert" className="form-error">
+      {evolution.error}
+    </p>
+  ) : (
+    <EvolutionPanel rows={evolution.data?.rows ?? []} />
+  )
+
   const settingsTab = authenticated ? (
     <RoutesSettingsForm
       config={config.data}
@@ -152,6 +175,7 @@ export default function App() {
   const tabs: TabDef[] = [
     { id: 'overview', label: 'Overview', content: overviewTab },
     { id: 'activity', label: 'Activity', content: activityTab },
+    { id: 'evolution', label: 'Model Evolution', content: evolutionTab },
     { id: 'integrations', label: 'Integrations', content: integrationsTab },
     { id: 'settings', label: 'Settings', content: settingsTab },
   ]

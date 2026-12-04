@@ -152,6 +152,35 @@ export interface IntegrationsStatus {
   opencode: IntegrationState
 }
 
+// Mirrors management.evolution_report() / evolution/metrics.py exactly. A
+// window's own stats (accepted/rejected/etc.) share this shape whether they
+// are the current window or nested under `prior_window`; only the outer
+// row carries provider/model/workload/delta_pp/min_sample.
+export interface EvolutionWindowStats {
+  accepted: number
+  rejected_rework: number
+  positive_reasoning: number
+  unknown: number
+  unattributed: number
+  coverage: number | null
+  first_pass_rate: number | null
+  window_start: number
+  window_end: number
+}
+
+export interface EvolutionRow extends EvolutionWindowStats {
+  provider: string
+  model: string
+  workload: string
+  prior_window: EvolutionWindowStats
+  delta_pp: number | null
+  min_sample: number
+}
+
+export interface EvolutionResponse {
+  rows: EvolutionRow[]
+}
+
 export interface ApiErrorBody {
   error: { message: string }
 }

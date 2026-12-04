@@ -39,7 +39,7 @@ def connect():
     os.chmod(path, 0o600)
     db.executescript(SCHEMA)
     columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
-    for name in ('reason', 'model_reason', 'route'):
+    for name in ('reason', 'model_reason', 'route', 'turn_id'):
         if name not in columns:
             try:
                 db.execute('ALTER TABLE events ADD COLUMN ' + name + " TEXT DEFAULT ''")
@@ -51,7 +51,7 @@ def connect():
     return db
 
 
-def record(session, kind, provider, model, workload, status, reason='', model_reason='', route='', usage=None, cost_basis="unreported"):
+def record(session, kind, provider, model, workload, status, reason='', model_reason='', route='', usage=None, cost_basis="unreported", turn_id=''):
     # Preserve original positional (..., status, usage, cost_basis) API.
     if isinstance(reason, dict) or reason is None:
         usage, cost_basis = reason, model_reason or cost_basis
@@ -64,12 +64,13 @@ def record(session, kind, provider, model, workload, status, reason='', model_re
             cost = None
     input_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
     output_tokens = usage.get("completion_tokens", usage.get("output_tokens"))
+    turn_id = turn_id or ''
     with closing(connect()) as db, db:
         db.execute("""INSERT INTO events (ts, session, kind, provider, model, workload, status, reason, model_reason, route,
-                       input_tokens, output_tokens, cost_usd, cost_basis)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       input_tokens, output_tokens, cost_usd, cost_basis, turn_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                    (int(time.time()), session[:200], kind, provider, model, workload, status, reason[:200], model_reason[:200], route[:200],
-                    input_tokens, output_tokens, cost, cost_basis))
+                    input_tokens, output_tokens, cost, cost_basis, turn_id[:200]))
 
 
 def usage_rows(since_ts):

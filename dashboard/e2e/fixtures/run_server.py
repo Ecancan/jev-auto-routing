@@ -35,10 +35,12 @@ def main():
         shutil.rmtree(path, ignore_errors=True)
 
     from jev_router import ledger, paths, proxy, setup_token
+    from jev_router.evolution import store as evolution_store
 
     setup_token.main()
     seed_config(paths)
     seed_ledger(ledger, paths)
+    seed_evolution_outcomes(evolution_store)
     proxy.main(["--port", os.environ.get("E2E_PORT", "18867")])
 
 
@@ -86,6 +88,56 @@ def seed_ledger(ledger, paths):
             """INSERT INTO events (ts, session, kind, provider, model, workload, status, reason, model_reason,
                                      route, input_tokens, output_tokens, cost_usd, cost_basis)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
+
+
+def seed_evolution_outcomes(evolution_store):
+    """Synthetic Model Evolution outcome rows for the gate-5 fixture shape
+    (75% first-pass rate, 40% coverage, +25pp delta vs. the prior window),
+    scaled up by 3x from the plan's canonical A=3,R=1,unknown=6 numbers so
+    both windows clear the dashboard's real default min_sample=10 (the
+    ratios -- and so the displayed rate/coverage/delta -- are identical).
+    Plus one model/workload with only 'unknown' outcomes, to render the
+    null-rate ('no verdicts yet') / null-delta ('insufficient data') row.
+    Every id, provider and model name here is fabricated for this fixture;
+    no real session, transcript or ledger content is read or written."""
+    day = 86400
+    now = int(time.time())
+    window_end = (now // day) * day
+    window_start = window_end - 7 * day
+    prior_start = window_start - 7 * day
+    cur_ts = window_end - 100
+    prior_ts = window_start - 100
+    null_ts = window_end - 50
+
+    rows = []
+    for i in range(9):
+        rows.append(("e2e-evo-cur-acc-%d" % i, "openrouter", "deepseek/deepseek-v3.2", "coding",
+                     "accepted", False, "explicit_unambiguous_endorsement", cur_ts))
+    for i in range(3):
+        rows.append(("e2e-evo-cur-rej-%d" % i, "openrouter", "deepseek/deepseek-v3.2", "coding",
+                     "rejected_rework", False, "explicit_correction_requested", cur_ts))
+    for i in range(18):
+        rows.append(("e2e-evo-cur-unk-%d" % i, "openrouter", "deepseek/deepseek-v3.2", "coding",
+                     "unknown", False, "no_unambiguous_signal", cur_ts))
+    for i in range(6):
+        rows.append(("e2e-evo-prior-acc-%d" % i, "openrouter", "deepseek/deepseek-v3.2", "coding",
+                     "accepted", False, "explicit_unambiguous_endorsement", prior_ts))
+    for i in range(6):
+        rows.append(("e2e-evo-prior-rej-%d" % i, "openrouter", "deepseek/deepseek-v3.2", "coding",
+                     "rejected_rework", False, "explicit_correction_requested", prior_ts))
+    for i in range(5):
+        rows.append(("e2e-evo-null-unk-%d" % i, "anthropic", "claude-sonnet-5-5", "general",
+                     "unknown", False, "no_unambiguous_signal", null_ts))
+
+    with closing(evolution_store.connect()) as db, db:
+        for turn_id, provider, model, workload, label, positive_reasoning, reason_code, ts in rows:
+            evolution_store.upsert_outcome(
+                db, turn_id=turn_id, provider=provider, model=model, workload=workload, label=label,
+                positive_reasoning=positive_reasoning, reason_code=reason_code,
+                rubric_version="v1", answer_ts=ts,
+            )
+    # keep window_start/prior_start referenced for clarity of the fixture's shape
+    assert window_start > prior_start
 
 
 if __name__ == "__main__":

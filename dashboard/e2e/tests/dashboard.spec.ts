@@ -156,10 +156,11 @@ test.describe('dashboard', () => {
     await expect(page.getByRole('heading', { name: 'Spend over time' })).toHaveCount(0)
 
     // Arrow-key roving tabindex: focus is already on "Activity" after the
-    // click above, so ArrowRight should move to and select "Integrations".
+    // click above, so ArrowRight should move to and select "Model Evolution"
+    // (the tab immediately after Activity in TAB_IDS).
     await page.keyboard.press('ArrowRight')
-    await expect(page.getByRole('tab', { name: 'Integrations' })).toHaveAttribute('aria-selected', 'true')
-    await expect(page.getByRole('tab', { name: 'Integrations' })).toBeFocused()
+    await expect(page.getByRole('tab', { name: 'Model Evolution' })).toHaveAttribute('aria-selected', 'true')
+    await expect(page.getByRole('tab', { name: 'Model Evolution' })).toBeFocused()
   })
 
   test('full-page screenshot for visual review', async ({ page }, testInfo) => {
@@ -170,5 +171,31 @@ test.describe('dashboard', () => {
     await expect(page.getByRole('heading', { name: 'Integrations' })).toBeVisible()
     const width = testInfo.project.use.viewport?.width ?? 0
     await page.screenshot({ path: path.join(ARTIFACTS_DIR, `dashboard-${width}.png`), fullPage: true })
+  })
+
+  test('Model Evolution tab renders the gate-5 fixture rate and delta', async ({ page }, testInfo) => {
+    const problems = trackPageHealth(page)
+    await page.goto('/dashboard')
+    await expect(page.getByText('Loading statistics…')).toHaveCount(0, { timeout: 10_000 })
+    await signIn(page)
+    await openTab(page, 'Model Evolution')
+    await expect(page.getByRole('tab', { name: 'Model Evolution' })).toHaveAttribute('aria-selected', 'true')
+    await expect(page.getByText('Loading evolution metrics…')).toHaveCount(0, { timeout: 10_000 })
+
+    // Seeded by run_server.py's seed_evolution_outcomes(): scaled 3x from the
+    // plan's A=3,R=1,unknown=6 fixture so both windows clear the dashboard's
+    // real default min_sample=10, but the displayed rate/coverage/delta are
+    // identical: 75% first-pass rate, 40% coverage, +25 pp vs. the prior window.
+    await expect(page.getByText('75%')).toBeVisible()
+    await expect(page.getByText('40% (12/30)')).toBeVisible()
+    await expect(page.getByText('+25 pp')).toBeVisible()
+    // The null-rate/null-delta row (anthropic/claude-sonnet-5-5, unknown-only).
+    await expect(page.getByText('no verdicts yet')).toBeVisible()
+    await expect(page.getByText('insufficient data')).toBeVisible()
+
+    const width = testInfo.project.use.viewport?.width ?? 0
+    await page.screenshot({ path: path.join(ARTIFACTS_DIR, `evolution-${width}.png`), fullPage: true })
+
+    assertNoUnexpectedProblems(problems)
   })
 })

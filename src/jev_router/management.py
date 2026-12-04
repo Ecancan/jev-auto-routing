@@ -13,9 +13,12 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 from . import paths
+from .evolution import metrics as evolution_metrics_mod
+from .evolution import store as evolution_store
 
 LOCK = threading.RLock()
 SESSIONS = {}
@@ -149,6 +152,40 @@ def status(handler):
     }
 
 
+def evolution_report(query):
+    """Read-only aggregate first-pass acceptance metrics, grouped by actual
+    provider/model/workload; see evolution/metrics.py. Returns ONLY aggregate
+    rows -- no transcript, prompt, session text or per-message payload ever
+    appears here. ``days`` sizes both equal-length comparison windows
+    (default 7, i.e. last 7 complete days vs. the prior 7); ``min_sample``
+    (default evolution.metrics.DEFAULT_MIN_SAMPLE) is echoed per row and
+    suppresses delta_pp when either window's sample is below it."""
+    def _int_param(name, default):
+        values = query.get(name)
+        if not values:
+            return default
+        try:
+            return max(1, int(values[0]))
+        except (TypeError, ValueError):
+            return default
+
+    days = _int_param('days', 7)
+    min_sample = _int_param('min_sample', evolution_metrics_mod.DEFAULT_MIN_SAMPLE)
+    day_seconds = 86400
+    window_end = (int(time.time()) // day_seconds) * day_seconds  # last complete UTC day boundary
+    window_start = window_end - days * day_seconds
+    prior_window_end = window_start
+    prior_window_start = prior_window_end - days * day_seconds
+    rows = evolution_store.fetch_outcomes_in_window(prior_window_start)
+    return {
+        'rows': evolution_metrics_mod.compute_aggregate(
+            rows, window_start=window_start, window_end=window_end,
+            prior_window_start=prior_window_start, prior_window_end=prior_window_end,
+            min_sample=min_sample,
+        ),
+    }
+
+
 def local_request(h):
     from urllib.parse import urlsplit
     host = h.headers.get('Host', '')
@@ -185,13 +222,17 @@ def get(h):
     if not local_request(h):
         h.send_json(403, {'error': {'message': 'loopback host required'}})
         return True
-    if h.path in PUBLIC_READS:
+    parsed = urllib.parse.urlsplit(h.path)
+    path = parsed.path
+    if path in PUBLIC_READS:
         return False
     if not authorized(h):
         h.send_json(401, {'error': {'message': 'Sign in with local proxy token'}})
         return True
-    if h.path == '/api/integrations/status':
+    if path == '/api/integrations/status':
         h.send_json(200, status(h)); return True
+    if path == '/api/evolution':
+        h.send_json(200, evolution_report(urllib.parse.parse_qs(parsed.query))); return True
     return False
 
 

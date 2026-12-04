@@ -75,4 +75,55 @@ describe('api client', () => {
     expect(init.method).toBe('GET')
     expect(init.body).toBeUndefined()
   })
+
+  it('GETs /api/evolution and returns the rows shape unchanged', async () => {
+    const body = {
+      rows: [
+        {
+          provider: 'openrouter',
+          model: 'm1',
+          workload: 'coding',
+          accepted: 3,
+          rejected_rework: 1,
+          positive_reasoning: 0,
+          unknown: 6,
+          unattributed: 0,
+          coverage: 0.4,
+          first_pass_rate: 0.75,
+          window_start: 0,
+          window_end: 1000,
+          prior_window: {
+            accepted: 2,
+            rejected_rework: 2,
+            positive_reasoning: 0,
+            unknown: 0,
+            unattributed: 0,
+            coverage: 1,
+            first_pass_rate: 0.5,
+            window_start: -1000,
+            window_end: 0,
+          },
+          delta_pp: 25,
+          min_sample: 4,
+        },
+      ],
+    }
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await api.evolution()
+    expect(fetchMock).toHaveBeenCalledWith('/api/evolution', expect.objectContaining({ method: 'GET' }))
+    expect(result).toEqual(body)
+  })
+
+  it('rejects api.evolution with a 401 ApiError when signed out', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 401,
+        json: async () => ({ error: { message: 'Sign in with local proxy token' } }),
+      }),
+    )
+    await expect(api.evolution()).rejects.toMatchObject({ status: 401, message: 'Sign in with local proxy token' })
+  })
 })

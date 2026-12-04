@@ -1,6 +1,7 @@
 import type {
   ConfigPatch,
   ConfigUpdateResponse,
+  EvolutionResponse,
   IntegrationsStatus,
   RouterConfig,
   StatsResponse,
@@ -59,6 +60,9 @@ export const api = {
   },
   integrationsStatus(): Promise<IntegrationsStatus> {
     return call('/api/integrations/status')
+  },
+  evolution(): Promise<EvolutionResponse> {
+    return call('/api/evolution')
   },
   setOpenRouterKey(apiKey: string): Promise<{ status: string; verified: boolean }> {
     return call('/api/integrations/openrouter', { api_key: apiKey })

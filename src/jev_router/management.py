@@ -93,6 +93,15 @@ def validate(cfg):
                 raise ValueError('unsupported provider in decision_backends')
             if not isinstance(backend.get('model'), str) or not re.fullmatch(model_re, backend['model']):
                 raise ValueError('invalid model in decision_backends')
+    if 'allowed_hosts' in cfg:
+        hosts = cfg['allowed_hosts']
+        if not isinstance(hosts, list) or len(hosts) > MAX_ALLOWED_HOSTS:
+            raise ValueError('allowed_hosts must be a list of at most %d DNS names' % MAX_ALLOWED_HOSTS)
+        for name in hosts:
+            if not isinstance(name, str) or name != name.lower() or not HOSTNAME_RE.fullmatch(name):
+                raise ValueError('allowed_hosts entries must be lowercase DNS names (no wildcard, port or IP)')
+        if len(set(hosts)) != len(hosts):
+            raise ValueError('allowed_hosts contains duplicates')
     for field in ('premium_enabled', 'allow_delegation'):
         if field in cfg and type(cfg[field]) is not bool:
             raise ValueError(field + ' must be boolean')
@@ -186,7 +195,18 @@ def evolution_report(query):
     }
 
 
-def local_request(h):
+HOSTNAME_RE = re.compile(r'(?=.{1,253}\Z)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?\Z')
+MAX_ALLOWED_HOSTS = 20
+
+
+def allowed_hosts(h):
+    """Operator-approved DNS names (e.g. a Tailscale Services name) besides loopback."""
+    hosts = getattr(h, 'cfg', {}).get('allowed_hosts', [])
+    return [x for x in hosts if isinstance(x, str)]
+
+
+def strict_loopback(h):
+    """True only for 127.0.0.1/localhost/::1 on the router's own port."""
     from urllib.parse import urlsplit
     host = h.headers.get('Host', '')
     try:
@@ -197,6 +217,28 @@ def local_request(h):
         return False
     origin = h.headers.get('Origin')
     return not origin or origin == 'http://' + host
+
+
+def allowed_host_request(h):
+    """Exact-match an allow-listed DNS name served over HTTPS:443 (Tailscale Serve).
+
+    No wildcards, no IP literals, no other ports; Origin must match the same host.
+    """
+    from urllib.parse import urlsplit
+    host = h.headers.get('Host', '')
+    try:
+        parsed = urlsplit('https://' + host)
+        name, port = parsed.hostname, parsed.port
+    except ValueError:
+        return False
+    if not name or name not in allowed_hosts(h) or port not in (None, 443):
+        return False
+    origin = h.headers.get('Origin')
+    return not origin or origin == 'https://' + host
+
+
+def local_request(h):
+    return strict_loopback(h) or allowed_host_request(h)
 
 
 def authorized(h):
@@ -249,7 +291,8 @@ def post(h, body):
                     del SESSIONS[expired]
             SESSIONS[token] = now + 3600
         h.send_response(200)
-        h.send_header('Set-Cookie', 'jev_session=' + token + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600')
+        secure = '' if strict_loopback(h) else '; Secure'
+        h.send_header('Set-Cookie', 'jev_session=' + token + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600' + secure)
         h.send_header('Content-Length', '2'); h.send_header('Content-Type', 'application/json'); h.send_header('Cache-Control', 'no-store')
         h.end_headers(); h.wfile.write(b'{}'); return True
     if h.path == '/api/logout':
@@ -260,9 +303,12 @@ def post(h, body):
             SESSIONS.pop(session.value, None)
         h.send_json(200, {'status':'signed_out'}); return True
     if h.path == '/api/config':
-        allowed = {'routes','model_selection','decision_model','premium_enabled','minimum_openrouter_balance_usd','min_confidence','allow_delegation','decision_backends'}
+        allowed = {'routes','model_selection','decision_model','premium_enabled','minimum_openrouter_balance_usd','min_confidence','allow_delegation','decision_backends','allowed_hosts'}
         if set(body) - allowed:
             raise ValueError('unknown editable field')
+        if 'allowed_hosts' in body and not strict_loopback(h):
+            # The trust boundary may only be widened from the machine itself.
+            h.send_json(403, {'error': {'message': 'allowed_hosts can only be changed from loopback'}}); return True
         with LOCK:
             cfg = copy.deepcopy(cls.cfg)
             for key, value in body.items():

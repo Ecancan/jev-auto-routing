@@ -66,6 +66,46 @@ class ManagementHTTPTests(unittest.TestCase):
         self.assertNotIn(b'alert(', data)
         self.assertEqual(self.request('/health', auth=False)[0], 200)
 
+    def _set_hosts(self, hosts):
+        self.handler.cfg = {**self.handler.cfg, 'allowed_hosts': hosts}
+
+    def test_allowed_host_is_exact_https_only_and_wildcards_are_rejected(self):
+        name = 'jev-mac.tail1234.ts.net'
+        self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': name})[0], 403)
+        self._set_hosts([name])
+        self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': name})[0], 200)
+        self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': name + ':443'})[0], 200)
+        self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': name + ':8766'})[0], 403)
+        self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': 'x.' + name})[0], 403)
+        self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': 'evil.example'})[0], 403)
+        self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': name, 'Origin': 'https://evil.example'})[0], 403)
+        self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': name, 'Origin': 'https://' + name})[0], 200)
+        # Management still needs the token on an allowed host.
+        self.assertEqual(self.request('/api/config', auth=False, headers={'Host': name})[0], 401)
+        self.assertEqual(self.request('/api/config', headers={'Host': name})[0], 200)
+
+    def test_allowed_hosts_can_only_be_edited_from_loopback_and_are_validated(self):
+        name = 'jev-mac.tail1234.ts.net'
+        self._set_hosts([name])
+        code, _, _ = self.request('/api/config', {'allowed_hosts': ['other.tail1234.ts.net']}, headers={'Host': name})
+        self.assertEqual(code, 403)
+        self.assertEqual(self.handler.cfg['allowed_hosts'], [name])
+        for bad in (['*.ts.net'], ['10.0.0.1'], ['HOST.ts.net'], ['a.ts.net:443'], ['a.ts.net', 'a.ts.net'], 'a.ts.net', ['nodots'], ['a' * 64 + '.ts.net'], ['x%d.ts.net' % i for i in range(21)]):
+            self.assertEqual(self.request('/api/config', {'allowed_hosts': bad})[0], 400, bad)
+        code, data, _ = self.request('/api/config', {'allowed_hosts': [name, 'jev-earth.tail1234.ts.net']})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(self.handler.config_path.read_text())['allowed_hosts'], [name, 'jev-earth.tail1234.ts.net'])
+        self.assertEqual(self.request('/api/config', {'allowed_hosts': []})[0], 200)
+        self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': name})[0], 403)
+
+    def test_session_cookie_is_secure_only_on_allowed_host(self):
+        name = 'jev-mac.tail1234.ts.net'
+        self._set_hosts([name])
+        _, _, local = self.request('/api/session', {'token': self.handler.local_token}, auth=False)
+        self.assertNotIn('Secure', local['Set-Cookie'])
+        code, _, remote = self.request('/api/session', {'token': self.handler.local_token}, auth=False, headers={'Host': name})
+        self.assertEqual(code, 200); self.assertIn('; Secure', remote['Set-Cookie'])
+
     def test_session_cookie_and_cross_origin_and_host_denied(self):
         self.assertEqual(self.request('/api/session', {'token': 'bad'}, auth=False)[0], 401)
         code, _, headers = self.request('/api/session', {'token': self.handler.local_token}, auth=False)

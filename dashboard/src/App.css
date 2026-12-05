@@ -530,3 +530,15 @@ th {
     margin-left: 0;
   }
 }
+
+.routes-form textarea {
+  width: 100%;
+  font: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: inherit;
+  color: inherit;
+  border: 1px solid var(--border, currentColor);
+  border-radius: 6px;
+  padding: 8px;
+  resize: vertical;
+}

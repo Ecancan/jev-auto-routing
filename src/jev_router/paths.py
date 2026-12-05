@@ -32,7 +32,7 @@ def hermes_home() -> Path:
 
 def config_dir() -> Path:
     """Router-owned state outside the project (credentials, session affinity)."""
-    return HOME / ".config" / "jev-router"
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(HOME / ".config"))) / "jev-router"
 
 
 def repo_root() -> Path:
@@ -90,15 +90,15 @@ def matrix_markdown() -> Path:
 
 
 def ledger_file() -> Path:
-    return hermes_home() / "jev-auto-usage.sqlite3"
+    return config_dir() / "jev-auto-usage.sqlite3"
 
 
 def token_file() -> Path:
-    return hermes_home() / "jev-auto-token"
+    return config_dir() / "jev-auto-token"
 
 
 def hermes_env_file() -> Path:
-    return hermes_home() / ".env"
+    return config_dir() / "env"
 
 
 def session_state() -> Path:

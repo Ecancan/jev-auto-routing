@@ -117,7 +117,10 @@ WORKLOADS = ["coding", "agentic", "science", "engineering", "multilingual",
 
 def _bootstrap():
     """Hermes's own provider stack, so live probes use the real credentials."""
-    sys.path.insert(0, os.environ.get("HERMES_SOURCE", str(Path.home() / ".hermes" / "hermes-agent")))
+    source = Path(os.environ.get("HERMES_SOURCE", str(Path.home() / ".hermes" / "hermes-agent")))
+    if not source.is_dir():
+        raise SystemExit("Live probes need Hermes Agent (HERMES_SOURCE); rerun with --no-probe")
+    sys.path.insert(0, str(source))
     import hermes_bootstrap  # noqa: F401
 
 
@@ -158,7 +161,8 @@ def percentiles(scores):
 
 
 def build(probe_live=True):
-    _bootstrap()
+    if probe_live:
+        _bootstrap()
     from jev_router import catalog, proxy
     key = proxy.openrouter_key()
     if not key:

@@ -274,27 +274,8 @@ def pool_select(prompt, decision, cfg, key, usage_sink=None):
 
 
 def decision_chat_fn(provider, model, messages):
-    """Run a Jev-emulation chat call through Hermes's own provider resolver
-    (same mechanism as `subscription_completion`), so decision-making can
-    use a Jev model hosted outside OpenRouter (e.g. OpenCode Console's own
-    `jev-1.13`) without ever duplicating that credential."""
-    from agent.auxiliary_client import resolve_provider_client
-    client, resolved_model = resolve_provider_client(provider, model=model)
-    if client is None:
-        raise RuntimeError(f"Hermes {provider} credentials are not connected for decisions")
-    try:
-        result = client.chat.completions.create(model=resolved_model or model, messages=messages, timeout=30,
-                                                extra_headers=_opencode_extra_headers(provider))
-    finally:
-        close_fn = getattr(client, "close", None)
-        if callable(close_fn):
-            close_fn()
-    content = result.choices[0].message.content
-    usage = getattr(result, "usage", None)
-    usage_dict = ({"prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
-                   "completion_tokens": getattr(usage, "completion_tokens", 0) or 0}
-                  if usage is not None else None)
-    return content, usage_dict
+    result = subscription_completion(provider, model, {"messages": messages})
+    return result["choices"][0]["message"]["content"], result.get("usage")
 
 
 def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, turn_id=''):
@@ -373,44 +354,26 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, tur
 
 
 def codex_completion(body, model):
-    # Use Hermes's own OAuth credential refresh, Chat -> Responses conversion,
-    # streaming collector, and function-call normalizer. Never copy its token.
-    from agent.auxiliary_client import _build_codex_client
-    client, _ = _build_codex_client(model)
-    if client is None:
-        raise RuntimeError("Hermes openai-codex OAuth is not connected")
-    try:
-        return client.chat.completions.create(
-            model=model, messages=body["messages"], tools=body.get("tools"),
-            tool_choice=body.get("tool_choice", "auto"), timeout=180,
-        )
-    finally:
-        client.close()
-
+    return subscription_completion("openai-codex", model, body)
 
 def subscription_completion(provider, model, body):
-    """Generic path for any other subscription credential Hermes already
-    manages (e.g. a native Anthropic plan, or an OpenCode OAuth/API-key
-    account) via Hermes's own provider resolver; the token/key never leaves
-    this process."""
-    from agent.auxiliary_client import resolve_provider_client
-    client, resolved_model = resolve_provider_client(provider, model=model)
-    if client is None:
-        raise RuntimeError(f"Hermes {provider} credentials are not connected")
-    try:
-        return client.chat.completions.create(
-            model=resolved_model or model, messages=body["messages"], tools=body.get("tools"),
-            tool_choice=body.get("tool_choice", "auto"), timeout=180,
-            extra_headers=_opencode_extra_headers(
-                provider, next((str(m.get("content")) for m in body["messages"] if m.get("role") == "user"), None)),
-        )
-    finally:
-        close_fn = getattr(client, "close", None)
-        if callable(close_fn):
-            close_fn()
-
+    if provider in OPENCODE_PROVIDERS:
+        from .go_subscription import complete
+    elif provider == "anthropic":
+        from .claude_subscription import complete
+    elif provider == "openai-codex":
+        from .codex_subscription import complete
+    else:
+        raise ValueError(f"Unsupported subscription provider: {provider}")
+    # The downstream handler emits SSE from the completed message.
+    return complete({**body, "stream": False}, model)
 
 def subscription_payload(result):
+    if isinstance(result, dict):
+        choice = result["choices"][0]
+        if not isinstance(choice.get("message"), dict):
+            raise ValueError("Invalid subscription completion")
+        return {**result, "model": "auto", "usage": result.get("usage") or {}}
     choice = result.choices[0]
     message = {"role": "assistant", "content": choice.message.content}
     if choice.message.tool_calls:

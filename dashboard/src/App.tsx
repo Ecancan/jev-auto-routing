@@ -8,6 +8,7 @@ import { LoginForm } from './components/LoginForm'
 import { MetricCard } from './components/MetricCard'
 import { ModelBreakdownTable } from './components/ModelBreakdownTable'
 import { RoutesSettingsForm } from './components/RoutesSettingsForm'
+import { AllowedHostsPanel } from './components/AllowedHostsPanel'
 import { SpendChart } from './components/SpendChart'
 import { StatusDot } from './components/StatusDot'
 import { Tabs } from './components/Tabs'
@@ -161,13 +162,21 @@ export default function App() {
   )
 
   const settingsTab = authenticated ? (
-    <RoutesSettingsForm
-      config={config.data}
-      onSaved={() => {
-        void config.refresh()
-      }}
-      onDirtyChange={setSettingsDirty}
-    />
+    <>
+      <RoutesSettingsForm
+        config={config.data}
+        onSaved={() => {
+          void config.refresh()
+        }}
+        onDirtyChange={setSettingsDirty}
+      />
+      <AllowedHostsPanel
+        config={config.data}
+        onSaved={() => {
+          void config.refresh()
+        }}
+      />
+    </>
   ) : (
     <p className="empty-state">Sign in to edit routes and policy.</p>
   )

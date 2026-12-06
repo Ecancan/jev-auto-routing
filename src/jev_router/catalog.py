@@ -1,7 +1,9 @@
+#!/usr/bin/env python3
 """Live account catalogs and task-matched OpenRouter benchmark shortlists."""
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import urllib.parse
@@ -10,6 +12,7 @@ import urllib.request
 _CACHE: dict[str, tuple[float, object]] = {}
 _LOCK = threading.Lock()
 TTL = 3600
+LOG = logging.getLogger("jev.catalog")
 
 # Official benchmark endpoints are not equivalent: never compare raw scores
 # across tasks or sources. The scores only rank candidates within one workload.
@@ -45,32 +48,51 @@ def cached(url, key):
 
 
 def codex_models(fallback):
-    """Account-scoped live model descriptions; never treat static hints as entitlements."""
-    from hermes_cli.auth import resolve_codex_runtime_credentials
-    from hermes_cli.codex_models import _ranked_slugs
-    from agent.codex_headers import codex_account_headers
-    from agent.model_metadata import fetch_codex_catalog_entries
-    import hashlib
-    import httpx
-
-    creds = resolve_codex_runtime_credentials(read_only=True)
-    identity = hashlib.sha256((creds["api_key"] + creds["base_url"]).encode()).hexdigest()
+    """Account-scoped live model descriptions; standalone fallback."""
     now = time.monotonic()
     with _LOCK:
-        item = _CACHE.get("codex:" + identity)
+        item = _CACHE.get("codex:standalone")
         if item and now - item[0] < TTL:
             return item[1]
-    token = creds["api_key"]
-    headers = {"Authorization": "Bearer " + token, **codex_account_headers(token)}
-    entries, _status = fetch_codex_catalog_entries(
-        lambda url: httpx.get(url, headers=headers, timeout=10), base_url=creds["base_url"])
-    indexed = {entry["slug"]: entry for entry in entries if isinstance(entry, dict) and entry.get("slug")}
-    models = {name: indexed[name] for name in _ranked_slugs(entries) if name in indexed}
-    if not models:
-        models = {fallback: {"description": "Configured fallback; live catalog unavailable"}}
-    with _LOCK:
-        _CACHE["codex:" + identity] = (time.monotonic(), models)
-    return models
+    try:
+        from .codex_subscription import fetch_catalog
+        models = fetch_catalog(fallback)
+        with _LOCK:
+            _CACHE["codex:standalone"] = (time.monotonic(), models)
+        return models
+    except Exception as exc:
+        LOG.debug("Standalone Codex catalog unavailable: %s", exc)
+
+    # Fallback to Hermes (optional)
+    try:
+        from hermes_cli.auth import resolve_codex_runtime_credentials
+        from hermes_cli.codex_models import _ranked_slugs
+        from agent.codex_headers import codex_account_headers
+        from agent.model_metadata import fetch_codex_catalog_entries
+        import hashlib
+        import httpx
+        
+        creds = resolve_codex_runtime_credentials(read_only=True)
+        identity = hashlib.sha256((creds["api_key"] + creds["base_url"]).encode()).hexdigest()
+        now = time.monotonic()
+        with _LOCK:
+            item = _CACHE.get("codex:" + identity)
+            if item and now - item[0] < TTL:
+                return item[1]
+        token = creds["api_key"]
+        headers = {"Authorization": "Bearer " + token, **codex_account_headers(token)}
+        entries, _status = fetch_codex_catalog_entries(
+            lambda url: httpx.get(url, headers=headers, timeout=10), base_url=creds["base_url"])
+        indexed = {entry["slug"]: entry for entry in entries if isinstance(entry, dict) and entry.get("slug")}
+        models = {name: indexed[name] for name in _ranked_slugs(entries) if name in indexed}
+        if not models:
+            models = {fallback: {"description": "Configured fallback; live catalog unavailable"}}
+        with _LOCK:
+            _CACHE["codex:" + identity] = (time.monotonic(), models)
+        return models
+    except ImportError:
+        # No Hermes available
+        return {fallback: {"description": "Standalone mode: Hermes not available"}}
 
 
 def price(model):
@@ -93,7 +115,7 @@ def benchmark_scores(key, workload):
             slug = entry.get("model_permaslug")
             if isinstance(score, (int, float)) and slug:
                 scores[slug] = max(scores.get(slug, float("-inf")), float(score))
-    except (OSError, KeyError, TypeError, ValueError):
+    except Exception:
         pass
     return scores, benchmark[1]
 

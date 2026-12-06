@@ -110,6 +110,7 @@ export interface RouterConfig {
   model_selection?: Record<string, SelectionPolicy>
   routes: Record<string, RouteValue>
   routing_mode?: string
+  allowed_hosts?: string[]
   // The pool policy block is machine-generated and read back verbatim; the
   // editor never writes to it, so its shape is left open here.
   pool?: Record<string, unknown>
@@ -126,6 +127,7 @@ export type ConfigPatch = Partial<
     | 'min_confidence'
     | 'allow_delegation'
     | 'decision_backends'
+    | 'allowed_hosts'
   >
 >
 

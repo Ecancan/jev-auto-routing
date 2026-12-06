@@ -49,17 +49,20 @@ def cached(url, key):
 
 def codex_models(fallback):
     """Account-scoped live model descriptions; standalone fallback."""
-    # First, try standalone codex_subscription's fetch_catalog
+    now = time.monotonic()
+    with _LOCK:
+        item = _CACHE.get("codex:standalone")
+        if item and now - item[0] < TTL:
+            return item[1]
     try:
         from .codex_subscription import fetch_catalog
         models = fetch_catalog(fallback)
-        if models:
-            return models
-    except ImportError:
-        pass
-    except Exception as e:
-        LOG.debug("Standalone Codex catalog fetch failed: %s", e)
-    
+        with _LOCK:
+            _CACHE["codex:standalone"] = (time.monotonic(), models)
+        return models
+    except Exception as exc:
+        LOG.debug("Standalone Codex catalog unavailable: %s", exc)
+
     # Fallback to Hermes (optional)
     try:
         from hermes_cli.auth import resolve_codex_runtime_credentials

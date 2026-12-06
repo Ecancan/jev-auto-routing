@@ -32,3 +32,6 @@ def main():
             raise RuntimeError("Proxy token mismatch between config env and token file")
     os.chmod(token_file, 0o600)
     print("Local token installed; value withheld")
+
+if __name__ == "__main__":
+    main()

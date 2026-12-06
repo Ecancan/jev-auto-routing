@@ -1,4 +1,3 @@
-import queue
 #!/usr/bin/env python3
 """
 OpenAI Codex subscription adapter for Jev router.
@@ -33,7 +32,7 @@ def _ensure_codex_available() -> None:
 
 
 class _Server:
-    __slots__ = ('_proc', '_stdin', '_receive_thread', '_event_queue')
+    __slots__ = ('_proc', '_stdin', '_receive_thread', '_event_queue', 'usage')
 
     def __init__(self) -> None:
         try:
@@ -51,6 +50,7 @@ class _Server:
         assert self._proc.stdin is not None
         self._stdin = self._proc.stdin
         self._event_queue = queue.Queue()
+        self.usage: dict = {}
         self._receive_thread = threading.Thread(
             target=self._receive_loop, daemon=True)
         self._receive_thread.start()
@@ -97,6 +97,8 @@ class _Server:
                 recv = self._event_queue.get(timeout=15.0)
             except queue.Empty:
                 raise TimeoutError(f'Expected {method} but nothing arrived')
+            if recv.get('method') == 'thread/tokenUsage/updated':
+                self.usage = recv.get('params', {}).get('tokenUsage', {}).get('last', {})
             if recv.get('method') == method:
                 return recv.get('params', {})
 
@@ -182,6 +184,9 @@ def complete(body: dict, model: str) -> dict:
         completed = server.wait_for('turn/completed')
         if completed.get('turn', {}).get('id') != turn_id:
             raise RuntimeError('Turn ID mismatch')
+        if completed['turn'].get('status', 'completed') != 'completed':
+            err = (completed['turn'].get('error') or {}).get('message', '')
+            raise RuntimeError('Codex turn failed: ' + err[:200])
         items = completed.get('turn', {}).get('items', [])
         agent = _find_agent_message(items)
         assistant_text = agent.get('text', '') if agent else ''
@@ -191,6 +196,8 @@ def complete(body: dict, model: str) -> dict:
 
         # Build OpenAI‑like response.
         choices = []
+        if not (agent or tool_calls):
+            raise RuntimeError('Codex turn produced no assistant output')
         if agent or tool_calls:
             message = {'role': 'assistant'}
             if agent:
@@ -210,7 +217,7 @@ def complete(body: dict, model: str) -> dict:
                 'finish_reason': 'stop'
             })
 
-        usage = completed.get('turn', {}).get('tokenUsage', {})
+        usage = getattr(server, 'usage', None) or completed.get('turn', {}).get('tokenUsage', {})
         return {
             'id': f"chatcmpl-{turn_id[:28]}",
             'object': 'chat.completion',
@@ -258,56 +265,21 @@ def _find_agent_message(items: List[dict]) -> Optional[dict]:
             return item
     return None
 
-import queue
 
 def fetch_catalog(fallback):
-    """Return a dict slug->model_info using codex app-server."""
-    import logging, json, shutil, subprocess, threading, time, sys, signal
-    LOG = logging.getLogger("jev.catalog")
-    cli = shutil.which("codex")
-    if not cli:
-        return {}
+    """slug -> model info for the signed-in account (``model/list`` over app-server)."""
+    _ensure_codex_available()
+    server = _Server()
     try:
-        proc = subprocess.Popen(
-            [cli, "app-server", "--listen", "stdio://"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1, close_fds=True
-        )
-        if sys.platform != "win32":
-            signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-        out_queue = queue.Queue()
-        def reader():
-            try:
-                for line in iter(proc.stdout.readline, ""):
-                    try:
-                        msg = json.loads(line)
-                        if msg.get("type") == "models/list":
-                            out_queue.put(msg.get("models", []))
-                            return
-                    except json.JSONDecodeError:
-                        pass
-            except (BrokenPipeError, OSError):
-                pass
-        th = threading.Thread(target=reader, daemon=True)
-        th.start()
-        proc.stdin.write(json.dumps({"type": "initialize", "capabilities": {"models": True}})+'\n')
-        proc.stdin.flush()
-        proc.stdin.write(json.dumps({"type": "models/list"})+'\n')
-        proc.stdin.flush()
-        time.sleep(0.8)
-        try:
-            models = out_queue.get(timeout=0.1)
-        except queue.Empty:
-            models = []
-        proc.terminate()
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait()
-        if models:
-            indexed = {m.get("slug"): m for m in models if isinstance(m, dict) and m.get("slug")}
-            return indexed
-        LOG.debug("Codex catalog empty; returning fallback")
-        return {fallback: {"description": "Active Codex subscription (standalone)"}}
-    except Exception as e:
-        LOG.debug("Codex catalog fetch failed: %s", e)
-        return {}
+        server.request('initialize', {
+            'clientInfo': {'name': 'jev_router', 'version': '0.3.0'},
+            'capabilities': {'experimentalApi': True}})
+        rows = server.request('model/list', {}).get('data', [])
+    finally:
+        server.close()
+    models = {}
+    for row in rows:
+        slug = row.get('model') or row.get('id')
+        if slug and ':' not in slug and not row.get('hidden'):
+            models[slug] = {'description': row.get('description') or row.get('displayName') or ''}
+    return models or {fallback: {'description': 'Configured fallback; live catalog unavailable'}}

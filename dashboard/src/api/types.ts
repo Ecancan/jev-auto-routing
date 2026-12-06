@@ -106,6 +106,7 @@ export interface RouterConfig {
   min_confidence: number
   allow_delegation?: boolean
   premium_enabled: boolean
+  fallback_free_only?: boolean
   minimum_openrouter_balance_usd: number
   model_selection?: Record<string, SelectionPolicy>
   routes: Record<string, RouteValue>
@@ -123,11 +124,13 @@ export type ConfigPatch = Partial<
     | 'model_selection'
     | 'decision_model'
     | 'premium_enabled'
+    | 'fallback_free_only'
     | 'minimum_openrouter_balance_usd'
     | 'min_confidence'
     | 'allow_delegation'
     | 'decision_backends'
     | 'allowed_hosts'
+    | 'routing_mode'
   >
 >
 

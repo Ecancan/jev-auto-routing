@@ -85,4 +85,31 @@ describe('RoutesSettingsForm', () => {
     await userEvent.click(screen.getByRole('button', { name: /remove subscription candidate 2/i }))
     expect(screen.queryByLabelText('subscription fallback model 2')).not.toBeInTheDocument()
   })
+
+  it('saves routing mode, free-only fallback and per-route free policy', async () => {
+    const cfg = baseConfig()
+    cfg.routing_mode = 'subscription_pool'
+    cfg.model_selection = { budget: { allow_free: false, minimum_context: 100000 } }
+    const saved = { ...cfg, routing_mode: 'legacy', fallback_free_only: true }
+    vi.mocked(api.updateConfig).mockResolvedValue({ status: 'updated', config: saved })
+    const onSaved = vi.fn()
+    render(<RoutesSettingsForm config={cfg} onSaved={onSaved} onDirtyChange={vi.fn()} />)
+
+    await userEvent.selectOptions(screen.getByLabelText(/routing mode/i), 'legacy')
+    await userEvent.click(screen.getByLabelText(/free-only fallback/i))
+    const budgetFree = screen.getAllByLabelText(/allow free/i)[0]
+    await userEvent.click(budgetFree)
+    const budgetContext = screen.getByLabelText('budget minimum context')
+    await userEvent.clear(budgetContext)
+    await userEvent.type(budgetContext, '50000')
+
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }))
+    await waitFor(() => expect(api.updateConfig).toHaveBeenCalled())
+    const patch = vi.mocked(api.updateConfig).mock.calls[0][0]
+    expect(patch.routing_mode).toBe('legacy')
+    expect(patch.fallback_free_only).toBe(true)
+    expect(patch.model_selection?.budget.allow_free).toBe(true)
+    expect(patch.model_selection?.budget.minimum_context).toBe(50000)
+    expect(onSaved).toHaveBeenCalledWith(saved)
+  })
 })

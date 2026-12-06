@@ -102,9 +102,11 @@ def validate(cfg):
                 raise ValueError('allowed_hosts entries must be lowercase DNS names (no wildcard, port or IP)')
         if len(set(hosts)) != len(hosts):
             raise ValueError('allowed_hosts contains duplicates')
-    for field in ('premium_enabled', 'allow_delegation'):
+    for field in ('premium_enabled', 'allow_delegation', 'fallback_free_only'):
         if field in cfg and type(cfg[field]) is not bool:
             raise ValueError(field + ' must be boolean')
+    if 'routing_mode' in cfg and cfg['routing_mode'] not in ('subscription_pool', 'legacy'):
+        raise ValueError('routing_mode must be subscription_pool or legacy')
     for field in ('min_confidence', 'minimum_openrouter_balance_usd'):
         value = cfg.get(field, 0)
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or (field == 'min_confidence' and value > 1):
@@ -303,7 +305,7 @@ def post(h, body):
             SESSIONS.pop(session.value, None)
         h.send_json(200, {'status':'signed_out'}); return True
     if h.path == '/api/config':
-        allowed = {'routes','model_selection','decision_model','premium_enabled','minimum_openrouter_balance_usd','min_confidence','allow_delegation','decision_backends','allowed_hosts'}
+        allowed = {'routes','model_selection','decision_model','premium_enabled','minimum_openrouter_balance_usd','min_confidence','allow_delegation','decision_backends','allowed_hosts','fallback_free_only','routing_mode'}
         if set(body) - allowed:
             raise ValueError('unknown editable field')
         if 'allowed_hosts' in body and not strict_loopback(h):

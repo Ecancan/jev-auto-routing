@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { api, ApiError } from '../api/client'
-import type { RouteCandidate, RouteValue, RouterConfig, RoutedProvider } from '../api/types'
+import type { RouteCandidate, RouteValue, RouterConfig, RoutedProvider, SelectionPolicy } from '../api/types'
 
 interface RoutesSettingsFormProps {
   config: RouterConfig | null
@@ -12,6 +12,14 @@ interface RoutesSettingsFormProps {
 const PROVIDERS: RoutedProvider[] = ['openrouter', 'openai-codex', 'anthropic', 'opencode-console', 'opencode-go']
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$/
 
+const ROUTING_MODES = [
+  { value: 'subscription_pool', label: 'Subscription pool — balance across all subscriptions' },
+  { value: 'legacy', label: 'Legacy — single subscription / budget / premium route' },
+] as const
+type RoutingMode = (typeof ROUTING_MODES)[number]['value']
+
+const POLICY_ROUTES = ['budget', 'premium'] as const
+
 interface RouteEditState {
   isArray: boolean
   candidates: RouteCandidate[]
@@ -21,8 +29,11 @@ interface FormState {
   decisionModel: string
   premiumEnabled: boolean
   allowDelegation: boolean
+  fallbackFreeOnly: boolean
   minConfidence: string
   minBalance: string
+  routingMode: RoutingMode
+  modelSelection: Record<string, SelectionPolicy>
   routes: Record<string, RouteEditState>
 }
 
@@ -36,12 +47,16 @@ function toEditState(routes: Record<string, RouteValue>): Record<string, RouteEd
 }
 
 function fromConfig(config: RouterConfig): FormState {
+  const mode = config.routing_mode === 'legacy' ? 'legacy' : 'subscription_pool'
   return {
     decisionModel: config.decision_model,
     premiumEnabled: config.premium_enabled,
     allowDelegation: config.allow_delegation ?? false,
+    fallbackFreeOnly: config.fallback_free_only ?? false,
     minConfidence: String(config.min_confidence),
     minBalance: String(config.minimum_openrouter_balance_usd),
+    routingMode: mode,
+    modelSelection: { ...(config.model_selection ?? {}) },
     routes: toEditState(config.routes),
   }
 }
@@ -60,6 +75,16 @@ function validate(form: FormState): FieldErrors {
   const balance = Number(form.minBalance)
   if (!Number.isFinite(balance) || balance < 0) {
     errors.minBalance = 'Enter a number of 0 or more.'
+  }
+  for (const routeName of POLICY_ROUTES) {
+    const policy = form.modelSelection[routeName]
+    if (!policy) continue
+    for (const field of ['minimum_context', 'max_input_usd_per_million', 'max_output_usd_per_million'] as const) {
+      const value = policy[field]
+      if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
+        errors[`policy.${routeName}.${field}`] = 'Enter a number of 0 or more.'
+      }
+    }
   }
   for (const [name, route] of Object.entries(form.routes)) {
     if (route.isArray && route.candidates.length === 0) {
@@ -118,6 +143,15 @@ export function RoutesSettingsForm({ config, onSaved, onDirtyChange }: RoutesSet
     markDirty()
   }
 
+  const updatePolicy = (routeName: string, patch: Partial<SelectionPolicy>) => {
+    setForm((prev) => {
+      if (!prev) return prev
+      const current = prev.modelSelection[routeName] ?? {}
+      return { ...prev, modelSelection: { ...prev.modelSelection, [routeName]: { ...current, ...patch } } }
+    })
+    markDirty()
+  }
+
   const addCandidate = (routeName: string) => {
     setForm((prev) => {
       if (!prev) return prev
@@ -166,6 +200,9 @@ export function RoutesSettingsForm({ config, onSaved, onDirtyChange }: RoutesSet
         decision_model: form.decisionModel,
         premium_enabled: form.premiumEnabled,
         allow_delegation: form.allowDelegation,
+        fallback_free_only: form.fallbackFreeOnly,
+        routing_mode: form.routingMode,
+        model_selection: form.modelSelection,
         min_confidence: Number(form.minConfidence),
         minimum_openrouter_balance_usd: Number(form.minBalance),
       })
@@ -224,6 +261,98 @@ export function RoutesSettingsForm({ config, onSaved, onDirtyChange }: RoutesSet
         />
         Allow delegation
       </label>
+      <label className="field-checkbox">
+        <input
+          type="checkbox"
+          checked={form.fallbackFreeOnly}
+          onChange={(e) => update({ fallbackFreeOnly: e.target.checked })}
+        />
+        Free-only fallback — when no subscription serves, use only live zero-price models (never paid budget)
+      </label>
+
+      <div className="field">
+        <label htmlFor="routing-mode">Routing mode</label>
+        <select
+          id="routing-mode"
+          value={form.routingMode}
+          onChange={(e) => update({ routingMode: e.target.value as RoutingMode })}
+        >
+          {ROUTING_MODES.map((mode) => (
+            <option key={mode.value} value={mode.value}>
+              {mode.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {POLICY_ROUTES.map((routeName) => {
+        const policy = form.modelSelection[routeName] ?? {}
+        return (
+          <fieldset key={routeName} className="route-group">
+            <legend>{routeName} selection policy</legend>
+            <label className="field-checkbox">
+              <input
+                type="checkbox"
+                checked={policy.allow_free ?? false}
+                onChange={(e) => updatePolicy(routeName, { allow_free: e.target.checked })}
+              />
+              Allow free (:free) models
+            </label>
+            <label className="field-inline">
+              <span>Minimum context</span>
+              <input
+                aria-label={`${routeName} minimum context`}
+                type="number"
+                min={0}
+                value={String(policy.minimum_context ?? '')}
+                onChange={(e) =>
+                  updatePolicy(routeName, {
+                    minimum_context: e.target.value === '' ? undefined : Number(e.target.value),
+                  })
+                }
+              />
+            </label>
+            <label className="field-inline">
+              <span>Max input USD / 1M</span>
+              <input
+                aria-label={`${routeName} max input price`}
+                type="number"
+                min={0}
+                step={0.01}
+                value={String(policy.max_input_usd_per_million ?? '')}
+                onChange={(e) =>
+                  updatePolicy(routeName, {
+                    max_input_usd_per_million: e.target.value === '' ? undefined : Number(e.target.value),
+                  })
+                }
+              />
+            </label>
+            <label className="field-inline">
+              <span>Max output USD / 1M</span>
+              <input
+                aria-label={`${routeName} max output price`}
+                type="number"
+                min={0}
+                step={0.01}
+                value={String(policy.max_output_usd_per_million ?? '')}
+                onChange={(e) =>
+                  updatePolicy(routeName, {
+                    max_output_usd_per_million: e.target.value === '' ? undefined : Number(e.target.value),
+                  })
+                }
+              />
+            </label>
+            {(['minimum_context', 'max_input_usd_per_million', 'max_output_usd_per_million'] as const).map((field) => {
+              const errorKey = `policy.${routeName}.${field}`
+              return errors[errorKey] ? (
+                <p key={errorKey} role="alert" className="form-error">
+                  {errors[errorKey]}
+                </p>
+              ) : null
+            })}
+          </fieldset>
+        )
+      })}
 
       <div className="field">
         <label htmlFor="min-confidence">Minimum confidence (0–1)</label>

@@ -147,6 +147,23 @@ class ManagementHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('/api/config', {'routes':routes})[0], 400)
         self.assertEqual(self.request('/api/config', [1])[0], 400)
 
+    def test_routing_and_free_fallback_flags_persist(self):
+        body = {'routing_mode': 'legacy', 'fallback_free_only': True,
+                'model_selection': {'budget': {'allow_free': True, 'minimum_context': 50000}}}
+        self.assertEqual(self.request('/api/config', body)[0], 200)
+        cfg = json.loads(self.request('/api/config')[1])
+        self.assertEqual(cfg['routing_mode'], 'legacy')
+        self.assertIs(cfg['fallback_free_only'], True)
+        self.assertEqual(cfg['model_selection']['budget']['allow_free'], True)
+        self.assertEqual(json.loads(self.handler.config_path.read_text()), cfg)
+        # Invalid values are rejected and the file is left untouched.
+        original = self.handler.config_path.read_bytes()
+        for bad in ({'routing_mode': 'pool'}, {'routing_mode': 1},
+                    {'fallback_free_only': 'yes'},
+                    {'model_selection': {'budget': {'allow_free': 'yes'}}}):
+            self.assertEqual(self.request('/api/config', bad)[0], 400, bad)
+            self.assertEqual(original, self.handler.config_path.read_bytes())
+
     def test_key_validation_persistence_redaction_and_backend_failures(self):
         key = 'sk-or-v1-' + 'x'*40
         self.assertEqual(self.request('/api/integrations/openrouter', {'api_key':'bad'})[0], 400)

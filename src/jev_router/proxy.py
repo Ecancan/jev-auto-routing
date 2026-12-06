@@ -22,7 +22,7 @@ import uuid
 
 import sqlite3
 
-from . import auth_health, catalog, ledger, management, paths, pool, router
+from . import auth_health, catalog, ledger, management, matrix_refresh, paths, pool, router
 
 LOG = logging.getLogger("jev.proxy")
 MAX_REQUEST = 16 * 1024 * 1024
@@ -525,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, self.integrations_status())
         if self.path in ("/health", "/v1/models"):
             if self.path == "/health":
-                self.send_json(200, {"status": "ok"})
+                self.send_json(200, {"status": "ok", **matrix_refresh.matrix_status(self.cfg)})
             else:
                 self.send_json(200, {"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "jev-auto"}]})
             return
@@ -575,6 +575,10 @@ class Handler(BaseHTTPRequestHandler):
             if any(not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user", "assistant", "tool", "function") for m in body["messages"]):
                 return self.send_json(400, {"error": {"message": "invalid message structure"}})
             with management.LOCK:
+                # Lazy matrix refresh: a stale (>24h) matrix is rebuilt in the
+                # background before this prompt is routed; routing itself never
+                # waits on the build and never fails because of it.
+                matrix_refresh.maybe_refresh(self.cfg)
                 decision = choose_route(body, self.headers, self.states, self.cfg, self.key, sid=sid, usage_sink=None, turn_id=turn_id)
             LOG.info("session=%s workload=%s difficulty=%s route=%s provider=%s model=%s reason=%s model_reason=%s score=%s shares24h=[%s]", sid, decision.get("workload", "general"), decision.get("difficulty", "-"), decision["route"], decision["provider"], decision["model"], decision["reason"], decision.get("model_reason", ""), decision.get("pool_score", "-"), decision.get("pool_shares", ""))
             if decision["provider"] == "openrouter":

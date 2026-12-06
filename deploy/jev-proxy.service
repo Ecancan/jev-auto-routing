@@ -5,11 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/jev-router
+WorkingDirectory=%h/Projects/jev-auto
 Environment=HERMES_HOME=%h/.hermes
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/bin/sh %h/jev-router/scripts/serve.sh
-Restart=on-failure
+ExecStart=/bin/sh %h/Projects/jev-auto/scripts/serve.sh
+Restart=always
 RestartSec=5
 StandardOutput=append:%h/.hermes/logs/jev-proxy.log
 StandardError=append:%h/.hermes/logs/jev-proxy.log

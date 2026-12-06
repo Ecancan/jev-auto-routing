@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -27,6 +28,8 @@ import re
 import sys
 import time
 import uuid
+
+LOG = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -160,6 +163,41 @@ def percentiles(scores):
     return out
 
 
+def is_free_text_model(model):
+    """Fail closed on live OpenRouter monetary metadata, not relative quota cost.
+
+    Contract: https://openrouter.ai/docs/api/api-reference/models/get-models
+    Router aliases are not independently selectable models.
+    """
+    model_id = model.get("id")
+    if not isinstance(model_id, str) or not model_id or model_id.startswith("openrouter/"):
+        return False
+    if "text" not in (model.get("architecture") or {}).get("output_modalities", []):
+        return False
+    prices = model.get("pricing") or {}
+    if not {"prompt", "completion"}.issubset(prices):
+        return False
+    try:
+        return all(not isinstance(value, bool) and math.isfinite(float(value)) and float(value) == 0
+                   for value in prices.values())
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def refresh_codex_models(subscriptions):
+    """Never send a model ID absent from the signed-in CLI's live catalog."""
+    if "openai-codex" not in subscriptions:
+        return
+    from jev_router.codex_subscription import fetch_catalog
+    try:
+        live = fetch_catalog("")
+        known = subscriptions["openai-codex"]
+        subscriptions["openai-codex"] = {name: known.get(name, []) for name in live if name}
+    except Exception as exc:
+        LOG.warning("Codex live catalog unavailable (%s); exclude stale candidates", type(exc).__name__)
+        subscriptions["openai-codex"] = {}
+
+
 def build(probe_live=True):
     if probe_live:
         _bootstrap()
@@ -179,12 +217,23 @@ def build(probe_live=True):
                 raw[slug] = max(raw.get(slug, float("-inf")), float(score))
         bench[workload] = {"metric": metric, "source": query, "pct": percentiles(raw), "raw": raw}
 
+    # This invocation fetches the live catalog anew (including daily refreshes).
+    # Do not infer free Go access from these prices: Console's official harness
+    # docs restrict free-tier chat models to OpenCode itself (other harnesses 403).
+    # https://opencode.ai/docs/console/harnesses/
     pricing = {}
+    free_model_ids = set()
     for model in catalog._fetch("https://openrouter.ai/api/v1/models", key)["data"]:
         prompt_cost, completion_cost = catalog.price(model)
         if math.isfinite(prompt_cost) and prompt_cost >= 0 and completion_cost >= 0:
             # Blend weighted like an agent turn: long input, short output.
-            pricing[model["id"]] = (3 * prompt_cost + completion_cost) / 4
+            blended = (3 * prompt_cost + completion_cost) / 4
+            pricing[model["id"]] = blended
+            # Mark as free if both prompt and completion costs are zero
+            if is_free_text_model(model):
+                free_model_ids.add(model["id"])
+                pricing[model["id"]] = 0.0  # Ensure zero cost
+    LOG.info("Free OpenRouter models: %d", len(free_model_ids))
 
     previous = {}
     if OUT_JSON.exists():
@@ -194,6 +243,13 @@ def build(probe_live=True):
             previous = {}
 
     subscriptions = pool_subscriptions()
+    refresh_codex_models(subscriptions)
+    # Add free OpenRouter models to the matrix so they can be ranked
+    if free_model_ids:
+        openrouter_dict = subscriptions.setdefault("openrouter", {})
+        for model_id in free_model_ids:
+            openrouter_dict[model_id] = [model_id]
+        LOG.info("Added %d free OpenRouter models to matrix", len(free_model_ids))
     jobs = [(p, m) for p, models in subscriptions.items() for m in models]
     if probe_live:
         with cf.ThreadPoolExecutor(6) as ex:
@@ -229,9 +285,17 @@ def build(probe_live=True):
     lo, hi = (math.log(known[0]), math.log(known[-1])) if known else (0.0, 1.0)
     median = known[len(known) // 2] if known else None
     for r in rows:
-        price = r["blended_usd_per_m"] or median
-        r["quota_cost"] = round((math.log(price) - lo) / (hi - lo), 3) if price and hi > lo else 0.5
-        r["cost_imputed"] = r["blended_usd_per_m"] is None
+        # Monetary free status is provider-specific; benchmark aliases do not
+        # establish Go entitlement or a free endpoint. Go always keeps its guard.
+        is_free = r["provider"] == "openrouter" and r["model"] in free_model_ids
+        r["free"] = is_free
+        if is_free:
+            r["quota_cost"] = 0.0
+            r["cost_imputed"] = False
+        else:
+            price = r["blended_usd_per_m"] or median
+            r["quota_cost"] = round((math.log(price) - lo) / (hi - lo), 3) if price and hi > lo else 0.5
+            r["cost_imputed"] = r["blended_usd_per_m"] is None
 
     matrix = {"generated_at": int(time.time()), "workloads": WORKLOADS,
               "benchmarks": {w: {"metric": b["metric"], "source": b["source"], "population": len(b["raw"])}
@@ -250,7 +314,7 @@ def render_md(matrix):
              "`*` = no published score, imputed. Cost = relative quota burn (0 cheap .. 1 expensive).", "",
              "| Sub | Model | OK | " + " | ".join(matrix["workloads"]) + " | Cost |",
              "|---|---|---|" + "---|" * len(matrix["workloads"]) + "---|"]
-    short = {"openai-codex": "Codex", "anthropic": "Claude", "opencode-console": "OpenCode", "opencode-go": "OpenCode"}
+    short = {"openai-codex": "Codex", "anthropic": "Claude", "opencode-console": "OpenCode", "opencode-go": "OpenCode", "openrouter": "OpenRouter"}
     for r in sorted(matrix["models"], key=lambda r: (r["provider"], -r["quality"]["general"])):
         cells = [f"{r['quality'][w]:.2f}{'*' if w in r['imputed'] else ''}" for w in matrix["workloads"]]
         lines.append(f"| {short[r['provider']]} | {r['model']} | {'✅' if r['available'] else '❌'} | "

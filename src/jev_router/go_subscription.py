@@ -45,6 +45,7 @@ def _request(url, key, body=None):
         with urllib.request.build_opener(_NoRedirect()).open(req, timeout=TIMEOUT) as response:
             data = json.load(response)
     except urllib.error.HTTPError as exc:
+        # Never expose upstream error bodies, which can echo credentials.
         raise GoSubscriptionError("Go request failed (HTTP %s)" % exc.code, exc.code) from None
     except (OSError, ValueError):
         raise GoSubscriptionError("Go transport or JSON response failed") from None
@@ -67,8 +68,9 @@ def complete(body: dict, model: str) -> dict:
     usage = _request(USAGE_URL, key).get("usage", {})
     for name in ("rolling", "weekly", "monthly"):
         meter = usage.get(name, {}) if isinstance(usage, dict) else {}
+        meter = meter if isinstance(meter, dict) else {}
         percent = meter.get("percent")
-        if meter.get("status") != "ok" or not isinstance(percent, (int, float)) or not 0 <= percent < 100:
+        if meter.get("status") != "ok" or isinstance(percent, bool) or not isinstance(percent, (int, float)) or not 0 <= percent < 100:
             raise GoSubscriptionError("Go allowance unavailable or exhausted", 429)
     if model.startswith("opencode-go/"):
         model = model[len("opencode-go/"):]

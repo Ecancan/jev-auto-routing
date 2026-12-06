@@ -343,6 +343,8 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, tur
             decision["model"], _ = select_upstream(latest, decision, cfg, key,
                                                     bool(body.get("tools")), usage_sink=sink_with_capture)
             state[sid]["route"] = "subscription"
+    if cfg.get("fallback_free_only", False) and decision.get("route") == "budget":
+        decision = free_fallback(body, decision, cfg, key, usage_sink=sink_with_capture)
     # One ledger entry per real decision API response, including model selection.
     for usage in captured_usage:
         record_event(sid, "decision", "openrouter", cfg["decision_model"], "routing", "complete",
@@ -351,6 +353,30 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, tur
                      turn_id=turn_id)
     states[sid] = {"decision": decision, "last_user": latest, "task": state[sid]["task"]}
     return decision
+
+
+def free_fallback(body, decision, cfg, key, usage_sink=None):
+    """Jev chooses only live, zero-priced candidates; no paid escape hatch."""
+    prompt = next((user_text(m) for m in reversed(body.get("messages", []))
+                   if m.get("role") == "user"), "")
+    # Conservative bound, including tools and the requested output budget.
+    context = len(json.dumps(body, ensure_ascii=False)) + int(body.get("max_tokens") or 4096)
+    candidates = catalog.free_models(key, bool(body.get("tools")), context)
+    if not candidates:
+        raise RuntimeError("No verified free model matches this request; paid fallback blocked")
+    scores, metric = catalog.benchmark_scores(key, decision.get("workload", "general"))
+    candidates.sort(key=lambda m: (scores.get(m["id"], -1), m.get("created") or 0), reverse=True)
+    choices = {m["id"]: json.dumps({"name": m.get("name"), "context": m.get("context_length"),
+               "benchmark": metric, "score": scores.get(m["id"]),
+               "description": m.get("description", "")[:600], "price": "verified zero"})
+               for m in candidates}
+    picked, reason = router.select_candidate(prompt, choices, cfg, key, candidates[0]["id"],
+                                             usage_sink=usage_sink)
+    if picked not in choices:
+        picked = candidates[0]["id"]
+    return {**decision, "route": "budget", "provider": "openrouter", "model": picked,
+            "free_only": True, "free_remaining": [m["id"] for m in candidates if m["id"] != picked],
+            "reason": "free_fallback", "model_reason": reason}
 
 
 def codex_completion(body, model):
@@ -613,9 +639,12 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 LOG.warning("All subscription credentials exhausted/failed (%s: %s); degrading to budget route",
                             type(exc).__name__, code)
-                budget = self.cfg["routes"]["budget"]
-                decision = {**decision, "route": "budget", "provider": budget["provider"],
-                            "model": budget["model"], "reason": "all_subscriptions_exhausted"}
+                if self.cfg.get("fallback_free_only", False):
+                    decision = free_fallback(body, decision, self.cfg, self.key)
+                else:
+                    budget = self.cfg["routes"]["budget"]
+                    decision = {**decision, "route": "budget", "provider": budget["provider"],
+                                "model": budget["model"], "reason": "all_subscriptions_exhausted"}
                 self.openrouter(body, decision, sid, turn_id)
                 return None
             record_event(sid, "inference", provider, model, decision.get("workload", "general"), "complete",
@@ -632,6 +661,17 @@ class Handler(BaseHTTPRequestHandler):
             if not key:
                 raise RuntimeError("OPENROUTER_API_KEY missing")
             outbound = {**body, "model": model}
+            if self.cfg.get("fallback_free_only", False) and decision.get("route") == "budget":
+                if not decision.get("free_only"):
+                    decision = free_fallback(body, decision, self.cfg, key)
+                    return self.openrouter(body, decision, sid, turn_id)
+                allowed = {m["id"] for m in catalog.free_models(key, bool(body.get("tools")))}
+                if model not in allowed:
+                    raise RuntimeError("Free model price/availability changed; paid fallback blocked")
+                # Prevent caller-supplied alternate paid models and charged plugins.
+                for field in ("models", "route", "plugins", "transforms", "provider"):
+                    outbound.pop(field, None)
+                outbound["provider"] = {"max_price": {"prompt": 0, "completion": 0, "request": 0}}
             if body.get("stream"):
                 outbound["stream_options"] = {**body.get("stream_options", {}), "include_usage": True}
             request = urllib.request.Request("https://openrouter.ai/api/v1/chat/completions",
@@ -675,6 +715,10 @@ class Handler(BaseHTTPRequestHandler):
             code = exc.code if isinstance(exc, urllib.error.HTTPError) else 502
             LOG.warning("OpenRouter failed (%s)", type(exc).__name__)
             if not started:
+                remaining = decision.get("free_remaining") or []
+                if decision.get("free_only") and remaining:
+                    next_decision = {**decision, "model": remaining[0], "free_remaining": remaining[1:]}
+                    return self.openrouter(body, next_decision, sid, turn_id)
                 return self.send_json(code, {"error": {"message": "OpenRouter request failed", "code": code}})
             try:
                 self.wfile.write(b'data: {"error":{"message":"OpenRouter stream interrupted"}}\n\ndata: [DONE]\n\n')

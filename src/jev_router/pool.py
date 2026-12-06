@@ -135,37 +135,15 @@ def rank(workload, difficulty, matrix, cfg, *, shares=None, limits=None, availab
     limits = limits or {}
     recent = list(_RECENT)[-s["recency_window"]:]
 
-    # Build a lookup of which models are free (quota_cost < 0.2)
-    free_models = {}
-    for row in matrix:
-        quota_cost = float(row.get("quota_cost", 0.5))
-        if quota_cost < 0.2:  # FREE_MODEL_THRESHOLD
-            free_models[(row["provider"], row["model"])] = True
-
     share_pen, limit_pen, excluded = {}, {}, set()
     for provider in pool:
         overs = [max(0.0, by_p.get(provider, 0.0) - s["target_share"][provider]) for by_p in shares.values()]
         share_pen[provider] = s["share_alpha"] * (sum(overs) / len(overs) if overs else 0.0)
         used, pace = window_pressure(limits.get(provider), now)
-        
-        # Check if this provider has ANY free models
-        has_free_models = any((provider, model) in free_models 
-                              for model in [row["model"] for row in matrix if row["provider"] == provider])
-        
-        # Don't exclude providers that have free models, even if limits are exhausted
-        # Free models should always be available as last resort
-        if used >= s["limit_used_hard"] and not has_free_models:
+        if used >= s["limit_used_hard"] or not available(provider):
             excluded.add(provider)
-            
-        # Free models shouldn't be penalized by limits
-        if has_free_models:
-            limit_pen[provider] = 0.0
-        else:
-            limit_pen[provider] = (s["limit_alpha"] * max(0.0, used - s["limit_used_soft"])
-                                   + s["pace_alpha"] * max(0.0, min(pace, 3.0) - 1.0))
-        if not available(provider):
-            excluded.add(provider)
-
+        limit_pen[provider] = (s["limit_alpha"] * max(0.0, used - s["limit_used_soft"])
+                               + s["pace_alpha"] * max(0.0, min(pace, 3.0) - 1.0))
 
     ranked = []
     for row in matrix:

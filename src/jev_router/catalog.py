@@ -103,6 +103,33 @@ def price(model):
         return float("inf"), float("inf")
 
 
+def free_models(key, tools_required=False, minimum_context=0):
+    """Only explicitly zero-priced text models; hourly revalidation of promotions."""
+    models = cached("https://openrouter.ai/api/v1/models", key or "")["data"]
+    eligible = []
+    for model in models:
+        name = model.get("id", "")
+        if (not name or name.startswith("openrouter/")
+                or model.get("name", "").startswith("Router:")):
+            continue
+        pricing = model.get("pricing") or {}
+        try:
+            from decimal import Decimal
+            costs = [Decimal(str(v)) for v in pricing.values()]
+            if price(model) != (0.0, 0.0) or not costs or any(v != 0 for v in costs):
+                continue
+        except (ValueError, TypeError, ArithmeticError):
+            continue
+        if "text" not in model.get("architecture", {}).get("output_modalities", []):
+            continue
+        if tools_required and "tools" not in model.get("supported_parameters", []):
+            continue
+        if (model.get("context_length") or 0) < minimum_context:
+            continue
+        eligible.append(model)
+    return eligible
+
+
 def benchmark_scores(key, workload):
     if not key:
         return {}, ""

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Install Jev Auto into Hermes, OpenCode, or both without changing defaults."""
 import argparse
 import json
@@ -21,10 +20,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.hermes and not args.opencode:
         parser.error("Choose --hermes, --opencode, or both")
-    home = paths.hermes_home()
+    # Ensure token placed under config_dir (XDG_CONFIG_HOME/jev-router/)
     setup_token.main()
+    token_path = paths.token_file()
     if args.hermes:
-        dest = home / "plugins" / "model-providers" / "jev-auto"
+        dest = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "plugins" / "model-providers" / "jev-auto"
         dest.mkdir(parents=True, exist_ok=True)
         for name in ("__init__.py", "plugin.yaml"):
             shutil.copy2(ROOT / "integrations" / "hermes" / "jev-auto" / name, dest / name)
@@ -33,12 +33,12 @@ def main(argv=None):
         subprocess.run(["hermes", "config", "set", "model.aliases.hermes-auto", json.dumps(alias)], check=True)
         print("Hermes: /model hermes-auto (default unchanged)")
     if args.opencode:
-        path = Path.home() / ".config" / "opencode" / "opencode.json"
+        path = paths.opencode_config()
         cfg = json.loads(path.read_text()) if path.exists() else {}
         cfg.setdefault("providers", {})["jev-auto"] = {
             "name": "Jev Auto", "package": "@opencode/ai/providers/openai-compatible",
             "settings": {"baseURL": f"http://127.0.0.1:{PORT}/v1",
-                         "apiKey": "{file:" + str(home / "jev-auto-token") + "}"},
+                         "apiKey": "{file:" + str(token_path) + "}"},
             "models": {"auto": {"modelID": "auto", "name": "Auto",
                                 "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
                                 "limit": {"context": 100000, "output": 8192}}},

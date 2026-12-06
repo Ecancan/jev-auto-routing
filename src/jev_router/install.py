@@ -22,8 +22,7 @@ def main(argv=None):
         parser.error("Choose --hermes, --opencode, or both")
     # Ensure token placed under config_dir (XDG_CONFIG_HOME/jev-router/)
     setup_token.main()
-    config_dir = paths.config_dir()
-    token_path = config_dir / "jev-auto-token"
+    token_path = paths.token_file()
     if args.hermes:
         dest = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "plugins" / "model-providers" / "jev-auto"
         dest.mkdir(parents=True, exist_ok=True)
@@ -34,7 +33,7 @@ def main(argv=None):
         subprocess.run(["hermes", "config", "set", "model.aliases.hermes-auto", json.dumps(alias)], check=True)
         print("Hermes: /model hermes-auto (default unchanged)")
     if args.opencode:
-        path = Path.home() / ".config" / "opencode" / "opencode.json"
+        path = paths.opencode_config()
         cfg = json.loads(path.read_text()) if path.exists() else {}
         cfg.setdefault("providers", {})["jev-auto"] = {
             "name": "Jev Auto", "package": "@opencode/ai/providers/openai-compatible",

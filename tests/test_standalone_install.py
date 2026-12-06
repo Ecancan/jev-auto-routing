@@ -44,17 +44,8 @@ def test_serve_uses_explicit_python_without_bootstrap(tmp_path):
 
 def test_explicit_hermes_home_preserves_legacy_token(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    # token_file returns config_dir, not hermes_home; but we want to verify hermes_home not used
-    # Actually, token_file now uses config_dir; we should not rely on HERMES_HOME.
-    # This test may be irrelevant; we can keep it to ensure config_dir works with HERMES_HOME set.
-    from jev_router import setup_token
-    setup_token.main()
-    # token_file location is config_dir, which is XDG_CONFIG_HOME/jev-router/ or ~/.config/jev-router/
-    # Since XDG_CONFIG_HOME not set, config_dir = ~/.config/jev-router (HOME is real home).
-    # That's not tmp_path; we need to monkeypatch HOME.
-    import jev_router.paths
-    monkeypatch.setattr(jev_router.paths, 'HOME', tmp_path)
-    assert paths.token_file() == tmp_path / '.config' / 'jev-router' / 'jev-auto-token'
+    assert paths.token_file() == tmp_path / 'jev-auto-token'
+    assert paths.ledger_file() == tmp_path / 'jev-auto-usage.sqlite3'
 
 
 def test_router_owned_paths_respect_xdg(tmp_path, monkeypatch):

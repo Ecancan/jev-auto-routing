@@ -16,4 +16,5 @@ if str(SRC) not in sys.path:
 # Machine state (ledger, token, config) must never touch the real ~/.hermes.
 _SANDBOX = tempfile.mkdtemp(prefix="jev-router-tests-")
 os.environ.setdefault("HERMES_HOME", _SANDBOX)
+os.environ.setdefault("XDG_CONFIG_HOME", str(Path(_SANDBOX) / "config"))
 os.environ.setdefault("JEV_ROUTER_VAR_DIR", str(Path(_SANDBOX) / "var"))

@@ -7,8 +7,7 @@ from jev_router import paths
 
 
 def main():
-    config_dir = paths.config_dir()
-    env_file = config_dir / "env"
+    env_file = paths.hermes_env_file()
     token_file = paths.token_file()
     parent = env_file.parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)

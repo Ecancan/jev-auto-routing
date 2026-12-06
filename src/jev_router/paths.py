@@ -89,16 +89,28 @@ def matrix_markdown() -> Path:
     return matrix_json().with_suffix(".md")
 
 
+def state_dir() -> Path:
+    """Where the ledger, proxy token and env file live.
+
+    Existing Hermes installs keep using ``$HERMES_HOME`` (their plugin and
+    OpenCode config already point there); a fresh standalone install uses
+    the router-owned config directory.
+    """
+    if "HERMES_HOME" in os.environ or (hermes_home() / "jev-auto-token").exists():
+        return hermes_home()
+    return config_dir()
+
+
 def ledger_file() -> Path:
-    return config_dir() / "jev-auto-usage.sqlite3"
+    return state_dir() / "jev-auto-usage.sqlite3"
 
 
 def token_file() -> Path:
-    return config_dir() / "jev-auto-token"
+    return state_dir() / "jev-auto-token"
 
 
 def hermes_env_file() -> Path:
-    return config_dir() / "env"
+    return state_dir() / (".env" if state_dir() == hermes_home() else "env")
 
 
 def session_state() -> Path:
@@ -114,7 +126,7 @@ def auth_health_cache() -> Path:
 
 
 def opencode_config() -> Path:
-    return HOME / ".config" / "opencode" / "opencode.json"
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(HOME / ".config"))) / "opencode" / "opencode.json"
 
 
 def maybe_var(name: str, env_var: str) -> Path:

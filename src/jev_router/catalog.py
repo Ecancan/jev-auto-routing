@@ -117,6 +117,41 @@ def benchmark_scores(key, workload):
     return scores, benchmark[1]
 
 
-def openrouter_models(key, workload, policy, fallback, tools_required):
-    from . import external
-    return external.openrouter_models(key, workload, policy, fallback, tools_required)
+def openrouter_models(key, workload, policy, fallback, tools_required=True):
+    """Filter the *whole* account catalog, then shortlist via relevant real scores.
+
+    Models absent from benchmark results are not assigned invented quality scores;
+    inexpensive and recent unscored candidates retain an exploration slot.
+    """
+    if not key:
+        return [], {}
+    catalog = cached("https://openrouter.ai/api/v1/models/user", key)["data"]
+    eligible = []
+    for model in catalog:
+        name = model.get("id", "")
+        if not name or model.get("name", "").startswith("Router:"):
+            continue  # A router's -1 price does not bound its downstream spend.
+        if name.endswith(":free") and not policy.get("allow_free", False):
+            continue
+        if "text" not in model.get("architecture", {}).get("output_modalities", []):
+            continue
+        if tools_required and "tools" not in model.get("supported_parameters", []):
+            continue
+        if (model.get("context_length") or 0) < policy.get("minimum_context", 100000):
+            continue
+        prompt_cost, completion_cost = price(model)
+        if prompt_cost < 0 or completion_cost < 0:
+            continue
+        if (prompt_cost > policy.get("max_input_usd_per_million", 1.0)
+                or completion_cost > policy.get("max_output_usd_per_million", 4.0)):
+            continue
+        eligible.append(model)
+    scores, _metric = benchmark_scores(key, workload)
+    # Mix ranked, low-cost, recent and configured fallback slots. The model
+    # decision stage chooses from this bounded set, not 400+ arbitrary strings.
+    ranked = sorted((m for m in eligible if m["id"] in scores),
+                    key=lambda m: scores[m["id"]], reverse=True)[:6]
+    cheap = sorted(eligible, key=lambda m: sum(price(m)))[:3]
+    new = sorted(eligible, key=lambda m: m.get("created") or 0, reverse=True)[:2]
+    preferred = [m for m in eligible if m["id"] == fallback]
+    return list({m["id"]: m for m in [*ranked, *cheap, *new, *preferred]}.values()), scores

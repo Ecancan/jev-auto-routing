@@ -140,8 +140,11 @@ def select_upstream(prompt, decision, cfg, key, tools_required, usage_sink=None)
         except (OSError, KeyError, ValueError, RuntimeError, ImportError):
             models = {fallback: {"description": "Configured fallback"}}
         scores, metric = catalog.benchmark_scores(key, workload) if key else ({}, "")
+        by_key = catalog.index_scores_by_key(scores)
         choices = {name: (str(info.get("description") or "OAuth model")[:140] + "; " +
-                          (f"{metric}={scores['openai/' + name]:g}" if 'openai/' + name in scores else "no comparable published score"))
+                          (f"{metric}={catalog.score_for_model(by_key, 'openai/' + name):g}"
+                           if catalog.score_for_model(by_key, 'openai/' + name) is not None
+                           else "no comparable published score"))
                    for name, info in models.items()}
     elif decision["provider"] == "openrouter":
         policy = cfg.get("model_selection", {}).get(decision["route"], {})
@@ -149,10 +152,12 @@ def select_upstream(prompt, decision, cfg, key, tools_required, usage_sink=None)
         if not models:
             raise RuntimeError("No eligible OpenRouter models under cost/context/tool limits")
         metric = catalog.BENCHMARKS.get(workload, catalog.BENCHMARKS["general"])[1]
+        by_key = catalog.index_scores_by_key(scores)
         choices = {}
         for model in models:
             input_cost, output_cost = catalog.price(model)
-            score = f"{metric}={scores[model['id']]:g}" if model["id"] in scores else "no comparable published score"
+            measured = catalog.catalog_score(by_key, model)
+            score = f"{metric}={measured:g}" if measured is not None else "no comparable published score"
             choices[model["id"]] = (f"{score}; ${input_cost:g}/${output_cost:g} per million input/output tokens; "
                                     f"context {model['context_length']} tokens")
     else:
@@ -365,9 +370,14 @@ def free_fallback(body, decision, cfg, key, usage_sink=None):
     if not candidates:
         raise RuntimeError("No verified free model matches this request; paid fallback blocked")
     scores, metric = catalog.benchmark_scores(key, decision.get("workload", "general"))
-    candidates.sort(key=lambda m: (scores.get(m["id"], -1), m.get("created") or 0), reverse=True)
+    # Free ids (`vendor/x:free`, `~vendor/x:free`) must match dated benchmark
+    # slugs (`vendor/x-20261015`); unmeasured models stay behind measured ones,
+    # newest first among equals. Jev decides from this measured ordering.
+    by_key = catalog.index_scores_by_key(scores)
+    candidates.sort(key=lambda m: (catalog.catalog_score(by_key, m) if catalog.catalog_score(by_key, m) is not None else -1,
+                                   m.get("created") or 0), reverse=True)
     choices = {m["id"]: json.dumps({"name": m.get("name"), "context": m.get("context_length"),
-               "benchmark": metric, "score": scores.get(m["id"]),
+               "benchmark": metric, "score": catalog.catalog_score(by_key, m),
                "description": m.get("description", "")[:600], "price": "verified zero"})
                for m in candidates}
     picked, reason = router.select_candidate(prompt, choices, cfg, key, candidates[0]["id"],

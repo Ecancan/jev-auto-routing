@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import urllib.parse
@@ -130,6 +131,42 @@ def free_models(key, tools_required=False, minimum_context=0):
     return eligible
 
 
+def normalize_model_key(model_id):
+    """One key for every spelling of a model across catalogs and benchmarks.
+
+    Benchmark slugs are dated (``vendor/x-20261015``) while served ids carry a
+    ``:free`` suffix or a leading ``~`` router marker (``vendor/x:free``,
+    ``~vendor/x:free``). Compare on the undated, suffix-free id so a measured
+    score is never lost to spelling differences.
+    """
+    key = (model_id or "").strip()
+    if key.startswith("~"):
+        key = key[1:]
+    if key.endswith(":free"):
+        key = key[:-len(":free")]
+    return re.sub(r"-\d{8}$", "", key)
+
+
+def index_scores_by_key(scores):
+    """Re-key raw benchmark slugs by :func:`normalize_model_key` (max wins)."""
+    indexed = {}
+    for slug, score in scores.items():
+        key = normalize_model_key(slug)
+        if key:
+            indexed[key] = max(indexed.get(key, float("-inf")), float(score))
+    return indexed
+
+
+def score_for_model(indexed, model_id):
+    """Measured score for a served id, or None when it has no published score."""
+    return indexed.get(normalize_model_key(model_id))
+
+
+def catalog_score(indexed, model):
+    """Score lookup for a catalog row (dict carrying its served ``id``)."""
+    return score_for_model(indexed, model.get("id"))
+
+
 def benchmark_scores(key, workload):
     if not key:
         return {}, ""
@@ -177,10 +214,11 @@ def openrouter_models(key, workload, policy, fallback, tools_required=True):
             continue
         eligible.append(model)
     scores, _metric = benchmark_scores(key, workload)
+    by_key = index_scores_by_key(scores)
     # Mix ranked, low-cost, recent and configured fallback slots. The model
     # decision stage chooses from this bounded set, not 400+ arbitrary strings.
-    ranked = sorted((m for m in eligible if m["id"] in scores),
-                    key=lambda m: scores[m["id"]], reverse=True)[:6]
+    ranked = sorted((m for m in eligible if catalog_score(by_key, m) is not None),
+                    key=lambda m: catalog_score(by_key, m), reverse=True)[:6]
     cheap = sorted(eligible, key=lambda m: sum(price(m)))[:3]
     new = sorted(eligible, key=lambda m: m.get("created") or 0, reverse=True)[:2]
     preferred = [m for m in eligible if m["id"] == fallback]

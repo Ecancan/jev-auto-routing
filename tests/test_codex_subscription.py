@@ -59,7 +59,7 @@ def test_complete_uses_native_subscription_and_returns_chat_completion():
     mock_cls.side_effect = MockServer
 
     import jev_router.codex_subscription as codex
-    with patch.object(codex, '_Server', mock_cls):
+    with patch.object(codex, '_Server', mock_cls), patch('jev_router.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
         result = complete(
             {'messages': [{'role': 'user', 'content': 'Hi'}]},
             'gpt-5.4-mini'
@@ -153,7 +153,7 @@ def test_works_with_tool_calls():
         def wait_for(self, m): return self.queue.pop(0)['params']
         def close(self): pass
 
-    with patch.object(codex, '_Server', Mock(return_value=MockServer())):
+    with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('jev_router.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
         result = codex.complete(body, 'gpt-5.4-mini')
     # The adapter should still return a choice (no assistant text, but tool_calls).
     choice = result['choices'][0]
@@ -176,7 +176,7 @@ def test_raises_on_unsupported_account_type():
         def wait_for(self, method): raise TimeoutError
         def close(self): pass
 
-    with patch.object(codex, '_Server', Mock(return_value=MockServer())):
+    with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('jev_router.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
         with pytest.raises(RuntimeError, match='subscription'):
             codex.complete({'messages': []}, 'test')
 
@@ -196,6 +196,6 @@ def test_fails_without_user_message():
         def wait_for(self, m): raise TimeoutError
         def close(self): pass
 
-    with patch.object(codex, '_Server', Mock(return_value=MockServer())):
+    with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('jev_router.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
         with pytest.raises(ValueError, match='No user message'):
             codex.complete({'messages': []}, 'gpt-5.4-mini')

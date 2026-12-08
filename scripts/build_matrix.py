@@ -263,7 +263,13 @@ def build(probe_live=True):
         slugs = subscriptions[provider][model]
         measured = {}
         for workload in WORKLOADS:
-            hits = [bench[workload]["pct"][s] for s in slugs if s in bench[workload]["pct"]]
+            # Benchmark slugs are dated and suffix-free (`vendor/x-20261015`);
+            # served ids may carry `:free`/`~` (`vendor/x:free`). Match on the
+            # shared normalized key or measured free models score as flat 0.40.
+            pct_by_key = {catalog.normalize_model_key(slug): pct
+                          for slug, pct in bench[workload]["pct"].items()}
+            hits = [pct_by_key[catalog.normalize_model_key(s)] for s in slugs
+                    if catalog.normalize_model_key(s) in pct_by_key]
             if hits:
                 measured[workload] = max(hits)
         mean = sum(measured.values()) / len(measured) if measured else None

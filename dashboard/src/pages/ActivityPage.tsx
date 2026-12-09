@@ -1,6 +1,8 @@
-import { useMemo, useState } from 'react'
-import { Search } from 'lucide-react'
-import type { RecentEvent, StatsResponse } from '@/api/types'
+import { useCallback, useMemo, useState } from 'react'
+import { Laptop, Search, Server, X } from 'lucide-react'
+import { api } from '@/api/client'
+import type { ActivityFilters, ActivityResponse, ClientModelRow, RecentEvent } from '@/api/types'
+import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -10,94 +12,325 @@ import { PageHeader } from '@/components/app/PageHeader'
 import { Panel } from '@/components/app/Panel'
 import { RoutePath } from '@/components/app/RoutePath'
 import { StatusDot } from '@/components/app/StatusDot'
-import { formatNumber, formatTimestamp, formatUsd, plural } from '@/lib/format'
-import type { PollResult } from '@/state/usePolling'
+import { harnessLabel, machineLabel } from '@/components/app/clients'
+import { formatCompact, formatNumber, formatRelative, formatTimestamp, formatUsd, plural } from '@/lib/format'
+import { cn } from '@/lib/utils'
+import { usePolling } from '@/state/usePolling'
 
-type KindFilter = 'all' | 'inference' | 'decision'
-type StatusFilter = 'all' | 'complete' | 'error'
+const ALL = '__all__'
+const UNKNOWN = '__unknown__'
 
-export function ActivityPage({ stats }: { stats: PollResult<StatsResponse> }) {
-  const events = useMemo(() => stats.data?.recent ?? [], [stats.data?.recent])
-  const [kind, setKind] = useState<KindFilter>('all')
-  const [provider, setProvider] = useState('all')
-  const [status, setStatus] = useState<StatusFilter>('all')
+type Filters = Required<Pick<ActivityFilters, 'days'>> & Omit<ActivityFilters, 'days' | 'limit' | 'before_id'>
+
+export function ActivityPage() {
+  const [filters, setFilters] = useState<Filters>({ days: 7 })
   const [query, setQuery] = useState('')
-  const providers = useMemo(() => Array.from(new Set(events.map((e) => e.provider))).sort(), [events])
+  const [older, setOlder] = useState<{ key: string; events: RecentEvent[]; next: number | null } | null>(null)
+  const key = JSON.stringify(filters)
+
+  const fetchActivity = useCallback(() => api.activity({ ...filters, limit: 200 }), [filters])
+  const activity = usePolling<ActivityResponse>(fetchActivity, 30_000, false)
+  const data = activity.data
+
+  const set = (patch: Partial<Filters>) => {
+    setOlder(null)
+    setFilters((prev) => {
+      const next = { ...prev, ...patch }
+      for (const k of Object.keys(next) as (keyof Filters)[]) if (next[k] === undefined) delete next[k]
+      return next
+    })
+  }
+
+  const loaded = useMemo(() => {
+    const extra = older && older.key === key ? older.events : []
+    return [...(data?.events ?? []), ...extra]
+  }, [data?.events, older, key])
+  const nextId = older && older.key === key ? older.next : (data?.next_before_id ?? null)
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return events
-      .filter((e) => kind === 'all' || e.kind === kind)
-      .filter((e) => provider === 'all' || e.provider === provider)
-      .filter((e) => status === 'all' || (status === 'complete' ? e.status === 'complete' : e.status !== 'complete'))
-      .filter((e) => !q || [e.model, e.reason, e.model_reason, e.route, e.workload, e.session].some((v) => v?.toLowerCase().includes(q)))
-      .sort((a, b) => b.ts - a.ts)
-  }, [events, kind, provider, status, query])
+    if (!q) return loaded
+    return loaded.filter((e) =>
+      [e.model, e.reason, e.model_reason, e.route, e.workload, e.client_machine, e.client_harness].some((v) => v?.toLowerCase().includes(q)),
+    )
+  }, [loaded, query])
+
+  const loadMore = async () => {
+    if (!nextId) return
+    const page = await api.activity({ ...filters, limit: 200, before_id: nextId })
+    setOlder({ key, events: [...(older && older.key === key ? older.events : []), ...page.events], next: page.next_before_id })
+  }
+
+  const active = Boolean(filters.machine !== undefined || filters.harness !== undefined || filters.provider || filters.kind || filters.status)
 
   return (
     <>
-      <PageHeader title="Activity" description="The last 100 routing decisions and model calls. Message content is never stored" />
-      <Panel bodyClassName="p-0">
+      <PageHeader
+        title="Activity"
+        description="Every routing decision and model call, with the machine and harness that sent it. Message content is never stored"
+      />
+
+      <ClientsPanel
+        rows={data?.clients ?? []}
+        loading={activity.loading}
+        selected={{ machine: filters.machine, harness: filters.harness }}
+        onSelect={(machine, harness) =>
+          filters.machine === machine && filters.harness === harness ? set({ machine: undefined, harness: undefined }) : set({ machine, harness })
+        }
+      />
+
+      <Panel bodyClassName="p-0" className="mt-3">
         <div className="flex flex-wrap items-center gap-2 border-b px-5 py-3">
-          <div className="relative w-full max-w-64">
+          <div className="relative w-full max-w-48">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" strokeWidth={1.5} />
             <Input aria-label="Search" placeholder="Search" className="h-8 pl-8" value={query} onChange={(e) => setQuery(e.target.value)} />
           </div>
-          <FilterSelect label="Kind" value={kind} onChange={(v) => setKind(v as KindFilter)} options={[['all', 'All kinds'], ['inference', 'Inference'], ['decision', 'Decision']]} />
-          <FilterSelect label="Provider" value={provider} onChange={setProvider} options={[['all', 'All providers'], ...providers.map((p) => [p, p] as [string, string])]} />
-          <FilterSelect label="Status" value={status} onChange={(v) => setStatus(v as StatusFilter)} options={[['all', 'Any status'], ['complete', 'Complete'], ['error', 'Failed']]} />
-          <span className="ml-auto font-mono text-[12px] text-muted-foreground">{plural(rows.length, 'event')}</span>
+          <FacetSelect
+            label="Machine"
+            all="All machines"
+            value={filters.machine}
+            options={data?.facets.machine ?? []}
+            render={machineLabel}
+            onChange={(v) => set({ machine: v })}
+          />
+          <FacetSelect
+            label="Harness"
+            all="All harnesses"
+            value={filters.harness}
+            options={data?.facets.harness ?? []}
+            render={harnessLabel}
+            onChange={(v) => set({ harness: v })}
+          />
+          <FacetSelect
+            label="Provider"
+            all="All providers"
+            value={filters.provider}
+            options={(data?.facets.provider ?? []).filter((f) => f.value)}
+            render={(v) => v}
+            onChange={(v) => set({ provider: v || undefined })}
+          />
+          <PlainSelect
+            label="Kind"
+            value={filters.kind ?? ALL}
+            options={[[ALL, 'All kinds'], ['inference', 'Inference'], ['decision', 'Decision']]}
+            onChange={(v) => set({ kind: v === ALL ? undefined : (v as Filters['kind']) })}
+          />
+          <PlainSelect
+            label="Status"
+            value={filters.status ?? ALL}
+            options={[[ALL, 'Any status'], ['complete', 'Complete'], ['error', 'Failed']]}
+            onChange={(v) => set({ status: v === ALL ? undefined : (v as Filters['status']) })}
+          />
+          <PlainSelect
+            label="Period"
+            value={String(filters.days)}
+            options={[['1', 'Last 24 hours'], ['7', 'Last 7 days'], ['30', 'Last 30 days'], ['90', 'Last 90 days']]}
+            onChange={(v) => set({ days: Number(v) })}
+          />
+          {active ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="text-subtle"
+              onClick={() => set({ machine: undefined, harness: undefined, provider: undefined, kind: undefined, status: undefined })}
+            >
+              <X /> Clear
+            </Button>
+          ) : null}
+          <span className="ml-auto font-mono text-[12px] text-muted-foreground tabular">
+            {data ? `${formatNumber(rows.length)} of ${plural(data.total, 'event')}` : ''}
+          </span>
         </div>
-        {stats.loading ? (
+        {activity.loading ? (
           <Empty>Loading</Empty>
+        ) : !data ? (
+          <Empty>{activity.error ?? 'Activity unavailable'}</Empty>
         ) : rows.length === 0 ? (
-          <Empty>{events.length === 0 ? 'No calls recorded yet. They appear here after the first auto request' : 'Nothing matches these filters'}</Empty>
+          <Empty>{data.total === 0 && !active ? 'No calls recorded in this period' : 'Nothing matches these filters'}</Empty>
         ) : (
-          <Table>
-            <TableHeader>
-              <TableRow className="hover:bg-transparent">
-                <TableHead className="w-32 pl-5">Time</TableHead>
-                <TableHead className="w-24">Kind</TableHead>
-                <TableHead>Route</TableHead>
-                <TableHead className="w-40">Lane</TableHead>
-                <TableHead>Reason</TableHead>
-                <TableHead className="w-32 text-right">Tokens in / out</TableHead>
-                <TableHead className="w-28 text-right">Cost</TableHead>
-                <TableHead className="w-28 pr-5">Status</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((event, i) => (
-                <EventRow key={`${event.ts}-${i}`} event={event} />
-              ))}
-            </TableBody>
-          </Table>
+          <>
+            <Table>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="w-28 pl-5">Time</TableHead>
+                  <TableHead className="w-56">Client</TableHead>
+                  <TableHead>Route</TableHead>
+                  <TableHead className="w-24">Kind</TableHead>
+                  <TableHead>Reason</TableHead>
+                  <TableHead className="w-32 text-right">Tokens in / out</TableHead>
+                  <TableHead className="w-24 text-right">Cost</TableHead>
+                  <TableHead className="w-28 pr-5">Status</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((event, i) => (
+                  <EventRow
+                    key={event.id ?? `${event.ts}-${i}`}
+                    event={event}
+                    onClient={() => set({ machine: event.client_machine ?? '', harness: event.client_harness ?? '' })}
+                  />
+                ))}
+              </TableBody>
+            </Table>
+            {nextId && !query ? (
+              <div className="border-t px-5 py-3 text-center">
+                <Button variant="ghost" size="sm" className="text-subtle" onClick={() => void loadMore()}>
+                  Load older events
+                </Button>
+              </div>
+            ) : null}
+          </>
         )}
       </Panel>
     </>
   )
 }
 
-function EventRow({ event }: { event: RecentEvent }) {
+function ClientIcon({ os, className }: { os?: string; className?: string }) {
+  const Icon = os && /mac|windows|ios/i.test(os) ? Laptop : Server
+  return <Icon className={cn('size-4 shrink-0 text-muted-foreground', className)} strokeWidth={1.5} aria-hidden="true" />
+}
+
+function ClientLabel({ machine, harness, version, os }: { machine?: string; harness?: string; version?: string; os?: string }) {
+  if (!machine && !harness) return <span className="text-[13px] text-muted-foreground">Not recorded</span>
+  return (
+    <span className="inline-flex min-w-0 items-center gap-2" title={[machine, os, harness && `${harness} ${version ?? ''}`].filter(Boolean).join(' · ')}>
+      <ClientIcon os={os} />
+      <span className="min-w-0 truncate text-[13px]">
+        {machineLabel(machine ?? '')}
+        <span className="text-muted-foreground"> · {harnessLabel(harness ?? '')}</span>
+      </span>
+    </span>
+  )
+}
+
+interface ClientGroup {
+  machine: string
+  os: string
+  harness: string
+  version: string
+  calls: number
+  tokens: number
+  last: number
+  models: ClientModelRow[]
+}
+
+function ClientsPanel({
+  rows,
+  loading,
+  selected,
+  onSelect,
+}: {
+  rows: ClientModelRow[]
+  loading: boolean
+  selected: { machine?: string; harness?: string }
+  onSelect: (machine: string, harness: string) => void
+}) {
+  const groups = useMemo(() => {
+    const map = new Map<string, ClientGroup>()
+    for (const row of rows) {
+      const id = `${row.machine}\u0000${row.harness}`
+      const group = map.get(id) ?? { machine: row.machine, os: row.os, harness: row.harness, version: row.version, calls: 0, tokens: 0, last: 0, models: [] }
+      group.calls += row.calls
+      group.tokens += row.tokens
+      group.last = Math.max(group.last, row.last_ts)
+      if (row.version > group.version) group.version = row.version
+      group.models.push(row)
+      map.set(id, group)
+    }
+    return Array.from(map.values()).sort((a, b) => b.calls - a.calls)
+  }, [rows])
+  const top = Math.max(1, ...groups.map((g) => g.calls))
+
+  return (
+    <Panel title="Clients" description="Model calls per machine and harness in this period. Select one to filter the log" bodyClassName="p-0 pt-4">
+      {loading ? (
+        <Empty>Loading</Empty>
+      ) : groups.length === 0 ? (
+        <Empty>No model calls in this period</Empty>
+      ) : (
+        <ul className="divide-y border-t">
+          {groups.map((g) => {
+            const isSelected = selected.machine === g.machine && selected.harness === g.harness
+            return (
+              <li key={`${g.machine}/${g.harness}`}>
+                <button
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => onSelect(g.machine, g.harness)}
+                  className={cn(
+                    'grid w-full grid-cols-1 gap-3 px-5 py-3 text-left transition-colors hover:bg-muted/40 focus-visible:bg-muted/40 focus-visible:outline-none md:grid-cols-[minmax(220px,1fr)_minmax(0,2fr)_140px]',
+                    isSelected && 'bg-muted/60 shadow-[inset_2px_0_0_var(--signal)]',
+                  )}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <ClientIcon os={g.os} />
+                      <span className="truncate">{machineLabel(g.machine)}</span>
+                    </div>
+                    <p className="mt-1 pl-6 text-[13px] text-muted-foreground">
+                      {harnessLabel(g.harness)}
+                      {g.version ? <span className="font-mono text-[12px]"> {g.version}</span> : null}
+                      {g.os ? ` · ${g.os}` : ''}
+                    </p>
+                  </div>
+                  <div className="flex min-w-0 flex-wrap content-center gap-x-4 gap-y-1">
+                    {g.models.slice(0, 4).map((m) => (
+                      <span key={`${m.provider}/${m.model}`} className="inline-flex min-w-0 max-w-full items-baseline gap-1.5">
+                        <RoutePath provider={m.provider} model={m.model} className="min-w-0" />
+                        <span className="shrink-0 font-mono text-[12px] text-muted-foreground tabular">{formatNumber(m.calls)}</span>
+                      </span>
+                    ))}
+                    {g.models.length > 4 ? <span className="text-[12px] text-muted-foreground">+{g.models.length - 4} more</span> : null}
+                  </div>
+                  <div className="grid content-center gap-1.5 md:text-right">
+                    <span className="font-mono text-[13px] tabular">
+                      {formatNumber(g.calls)} <span className="text-muted-foreground">calls</span>
+                    </span>
+                    <div className="h-1 overflow-hidden rounded-full bg-muted">
+                      <div className={cn('h-full rounded-full', isSelected ? 'bg-signal' : 'bg-chart-2')} style={{ width: `${Math.max(3, (g.calls / top) * 100)}%` }} />
+                    </div>
+                    <span className="text-[12px] text-muted-foreground">
+                      {formatCompact(g.tokens)} tok · {formatRelative(g.last)}
+                    </span>
+                  </div>
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </Panel>
+  )
+}
+
+function EventRow({ event, onClient }: { event: RecentEvent; onClient: () => void }) {
   const reason = event.reason || event.model_reason || ''
   return (
     <TableRow>
       <TableCell className="pl-5 font-mono text-[12px] text-muted-foreground tabular">{formatTimestamp(event.ts)}</TableCell>
-      <TableCell className="text-[13px] text-subtle">{event.kind === 'decision' ? 'Decision' : 'Inference'}</TableCell>
-      <TableCell className="max-w-[320px]">
+      <TableCell className="max-w-56">
+        <button
+          type="button"
+          onClick={onClient}
+          className="max-w-full rounded-sm text-left hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          title="Filter by this client"
+        >
+          <ClientLabel machine={event.client_machine} harness={event.client_harness} version={event.client_version} os={event.client_os} />
+        </button>
+      </TableCell>
+      <TableCell className="max-w-[300px]">
         <RoutePath provider={event.provider} model={event.model} />
       </TableCell>
-      <TableCell className="text-[13px] text-subtle">
-        {event.route || '—'}
-        {event.access_mode && event.access_mode !== event.route ? <span className="text-muted-foreground"> · {event.access_mode}</span> : null}
-      </TableCell>
-      <TableCell className="max-w-[280px]">
+      <TableCell className="text-[13px] text-subtle">{event.kind === 'decision' ? 'Decision' : 'Inference'}</TableCell>
+      <TableCell className="max-w-[240px]">
         {reason ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <span className="block truncate text-[13px] text-subtle">{reason}</span>
             </TooltipTrigger>
             <TooltipContent className="max-w-sm">
+              {event.route ? <p>Lane: {event.route}</p> : null}
               {event.reason ? <p>Route: {event.reason}</p> : null}
               {event.model_reason ? <p>Model: {event.model_reason}</p> : null}
             </TooltipContent>
@@ -119,10 +352,48 @@ function EventRow({ event }: { event: RecentEvent }) {
   )
 }
 
-function FilterSelect({ label, value, onChange, options }: { label: string; value: string; onChange: (v: string) => void; options: [string, string][] }) {
+function FacetSelect({
+  label,
+  all,
+  value,
+  options,
+  render,
+  onChange,
+}: {
+  label: string
+  all: string
+  value: string | undefined
+  options: { value: string; count: number }[]
+  render: (v: string) => string
+  onChange: (v: string | undefined) => void
+}) {
+  const current = value === undefined ? ALL : value === '' ? UNKNOWN : value
+  const known = options.some((o) => (o.value === '' ? UNKNOWN : o.value) === current)
+  return (
+    <Select value={current} onValueChange={(v) => onChange(v === ALL ? undefined : v === UNKNOWN ? '' : v)}>
+      <SelectTrigger size="sm" aria-label={label} className="[&_[data-count]]:hidden">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value={ALL}>{all}</SelectItem>
+        {!known && current !== ALL ? <SelectItem value={current}>{render(value ?? '')}</SelectItem> : null}
+        {options.map((o) => (
+          <SelectItem key={o.value || UNKNOWN} value={o.value || UNKNOWN}>
+            {render(o.value)}
+            <span data-count className="ml-auto pl-4 font-mono text-[12px] text-muted-foreground tabular">
+              {formatNumber(o.count)}
+            </span>
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  )
+}
+
+function PlainSelect({ label, value, onChange, options }: { label: string; value: string; onChange: (v: string) => void; options: [string, string][] }) {
   return (
     <Select value={value} onValueChange={onChange}>
-      <SelectTrigger size="sm" aria-label={label} className="min-w-32">
+      <SelectTrigger size="sm" aria-label={label}>
         <SelectValue />
       </SelectTrigger>
       <SelectContent>

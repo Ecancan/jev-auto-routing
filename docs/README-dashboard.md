@@ -50,6 +50,7 @@ Every key of `routes.json` is editable from the panel; saved changes are validat
 - **Access:** accounts (above) and allowed host names. A remote session may change the host list, but only from a signed-in account, and never in a way that removes the host it is using.
 - **System:** machine label, revision, config path, API token fingerprint (never the token), capability matrix age and a **Rebuild now** action.
 - **Limits:** live usage windows per subscription from `/api/limits`.
+- **Activity:** every decision and model call with the client that sent it. The machine comes from `tailscale whois` on the address `tailscale serve` forwards (`X-Forwarded-For`, trusted only from a loopback peer), so a client cannot name itself on the tailnet path; direct loopback calls show the router's own host name. The harness comes from `X-Routewise-Client: <name>/<version>` (the Hermes provider plugin sends it) or the User-Agent (`opencode/…`, `OpenAI/Python …`, `curl/…`). A clients summary groups calls by machine and harness with the models each used; filters cover machine, harness, provider, kind, status and period. Rows recorded before this feature show as not recorded.
 
 API and subscription identity is derived from the **executed provider**, not a route named `subscription`. Backend inference errors return an HTTP/SSE error and do not silently trigger paid inference failover.
 
@@ -74,6 +75,7 @@ All `/api/*` management reads and writes need a signed-in account cookie or the 
 - `GET /api/integrations/status` — sign-in state per provider, never CLI output or account identifiers.
 - `GET|POST /api/integrations/<openai-codex|opencode-go>/device-login` — status, start, or `{ "cancel": true }`.
 - `POST /api/integrations/openrouter` — `{ "api_key" }` or `{ "remove": true }`; `POST /api/integrations/openrouter/verify`.
+- `GET /api/activity` — public, metadata only. Query: `machine`, `harness`, `provider`, `model`, `kind`, `status` (`complete`/`error`), `days` (default 30), `limit` (≤500), `before_id` for older pages; an empty `machine=`/`harness=` selects rows with no client recorded. Returns `events`, `total`, `next_before_id`, `facets` and a per machine/harness/model `clients` summary.
 - `GET /api/evolution`, `GET /api/usage` — aggregate reports.
 
 ## Usage and privacy

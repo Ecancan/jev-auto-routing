@@ -206,7 +206,7 @@ export default function App() {
 function Page({ id, stats }: { id: PageId; stats: ReturnType<typeof usePolling<StatsResponse>> }) {
   switch (id) {
     case 'activity':
-      return <ActivityPage stats={stats} />
+      return <ActivityPage />
     case 'limits':
       return <LimitsPage />
     case 'evolution':

@@ -23,7 +23,7 @@ import uuid
 import sqlite3
 import threading
 
-from . import auth_health, catalog, claude_worker, ledger, management, matrix_refresh, paths, pool, router
+from . import auth_health, catalog, claude_worker, clients, ledger, management, matrix_refresh, paths, pool, router
 
 LOG = logging.getLogger("routewise.proxy")
 MAX_REQUEST = 16 * 1024 * 1024
@@ -78,6 +78,7 @@ def _status_code(exc):
 
 def record_event(*args, **kwargs):
     """Telemetry must never prevent a model reply."""
+    kwargs.setdefault("client", clients.current())
     try:
         # args: session, kind, provider, model, workload, status, reason, model_reason, route, usage, cost_basis
         ledger.record(*args, **kwargs)
@@ -630,6 +631,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": {"message": "hours must be an integer"}})
             by = (query.get("by") or ["provider"])[0]
             return self.send_json(200, ledger.usage_report(hours, "model" if by == "model" else "provider"))
+        if urllib.parse.urlsplit(self.path).path == "/api/activity":
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            one = lambda k: (query.get(k) or [None])[0]  # noqa: E731
+            filters = {k: one(k) for k in ("machine", "harness", "provider", "model", "kind", "status") if one(k) is not None}
+            try:
+                limit, before, days = int(one("limit") or 200), one("before_id"), int(one("days") or 30)
+                before = int(before) if before else None
+            except ValueError:
+                return self.send_json(400, {"error": {"message": "limit, before_id and days must be integers"}})
+            return self.send_json(200, ledger.activity(filters, limit=limit, before_id=before, days=days))
         if self.path == "/api/stats":
             import socket
             stats = ledger.snapshot()
@@ -696,6 +707,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/v1/chat/completions":
+            try:
+                clients.set_current(clients.identify(self.headers, self.client_address[0]))
+            except Exception:
+                clients.set_current(None)
             if body.get("model") != "auto" or not isinstance(body.get("messages"), list) or not body["messages"]:
                 return self.send_json(400, {"error": {"message": "model must be auto and messages nonempty"}})
             sid = hashlib.sha256(session_key(body, self.headers).encode()).hexdigest()[:12]

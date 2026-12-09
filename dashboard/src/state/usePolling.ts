@@ -52,7 +52,8 @@ export function usePolling<T>(
       void refresh()
     }, intervalMs)
     return () => window.clearInterval(id)
-  }, [refresh, intervalMs, paused, enabled])
+    // `fetcher` is a dependency so new arguments (e.g. changed filters) fetch at once.
+  }, [refresh, intervalMs, paused, enabled, fetcher])
 
   return { data, error, loading, refresh }
 }

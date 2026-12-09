@@ -47,6 +47,52 @@ export interface RecentEvent {
   // narrow instead of `string` so a new basis value is caught at compile time.
   cost_basis: 'reported' | 'unreported' | 'subscription'
   access_mode: AccessMode
+  // Who sent the request; '' on rows recorded before client tracking.
+  id?: number
+  client_machine?: string
+  client_os?: string
+  client_harness?: string
+  client_version?: string
+  client_address?: string
+}
+
+export interface Facet {
+  value: string
+  count: number
+}
+
+export interface ClientModelRow {
+  machine: string
+  os: string
+  harness: string
+  version: string
+  provider: string
+  model: string
+  calls: number
+  ok: number
+  tokens: number
+  cost_usd: number
+  last_ts: number
+}
+
+export interface ActivityResponse {
+  days: number
+  total: number
+  events: RecentEvent[]
+  next_before_id: number | null
+  facets: { machine: Facet[]; harness: Facet[]; provider: Facet[] }
+  clients: ClientModelRow[]
+}
+
+export interface ActivityFilters {
+  machine?: string
+  harness?: string
+  provider?: string
+  kind?: 'inference' | 'decision'
+  status?: 'complete' | 'error'
+  days?: number
+  limit?: number
+  before_id?: number
 }
 
 export interface LatestSuccess {

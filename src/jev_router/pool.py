@@ -145,10 +145,26 @@ def rank(workload, difficulty, matrix, cfg, *, shares=None, limits=None, availab
         limit_pen[provider] = (s["limit_alpha"] * max(0.0, used - s["limit_used_soft"])
                                + s["pace_alpha"] * max(0.0, min(pace, 3.0) - 1.0))
 
+    # Strict family rule: Claude models only exist under anthropic,
+    # GPT models only under openai-codex. Rows whose provider contradicts
+    # the family are dropped even if a stale matrix still lists them; and
+    # a Claude/GPT row under openrouter is likewise excluded from the pool
+    # (budget/premium route ids are separate, in routes.json).
+    def _pool_family_ok(provider, model):
+        low = str(model).lower()
+        bare = low.split("/", 1)[-1]
+        if "claude" in low and provider != "anthropic":
+            return False
+        if (bare.startswith("gpt-") or "/gpt-" in low or "chatgpt" in low) and provider != "openai-codex":
+            return False
+        return True
+
     ranked = []
     for row in matrix:
         provider = row["provider"]
         if provider not in pool or provider in excluded or not row.get("available", True):
+            continue
+        if not _pool_family_ok(provider, row["model"]):
             continue
         quality = float(row["quality"].get(workload, row["quality"].get("general", 0.4)))
         quota_cost = float(row.get("quota_cost", 0.5))

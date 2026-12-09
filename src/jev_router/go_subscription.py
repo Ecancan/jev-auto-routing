@@ -57,6 +57,54 @@ def _request(url, key, body=None):
     return data
 
 
+def usage_windows(payload):
+    """Parse the Go usage payload into pool limit windows.
+
+    Official contract: ``GET https://opencode.ai/inference/go/v1/usage`` with
+    the Go bearer key returns ``{"usage": {"rolling": {...}, "weekly": {...},
+    "monthly": {...}}}`` where each meter has ``status`` ("ok" when usable)
+    and ``percent`` (0-100 of that window's allowance already spent). The three
+    windows are account-scoped (because switching models draws from
+    the same allowance) so every one is reported to the pool; a numeric
+    percent is included even at 100 so the pool sees the exhaustion, but
+    meters without a number are skipped rather than shown as 0.
+    """
+    usage = (payload or {}).get("usage") if isinstance(payload, dict) else None
+    usage = usage if isinstance(usage, dict) else {}
+    windows = []
+    for name, label in (("rolling", "Go rolling (5h)"), ("weekly", "Go weekly"),
+                        ("monthly", "Go monthly")):
+        meter = usage.get(name)
+        meter = meter if isinstance(meter, dict) else {}
+        percent = meter.get("percent")
+        if isinstance(percent, bool) or not isinstance(percent, (int, float)):
+            continue
+        if not 0 <= float(percent) <= 100:
+            continue
+        windows.append({"label": label, "used_percent": float(percent),
+                        "reset_at": None, "scope": "account",
+                        "status": meter.get("status")})
+    return windows
+
+
+def fetch_usage_windows(key=None, transport=None):
+    """Read-only Go allowance windows for pool balancing; fail-open (None).
+
+    ``transport`` defaults to the authenticated ``_request(USAGE_URL, key)``
+    call and is injectable for tests. Returns ``{"windows": [...]}`` (possibly
+    empty) or ``None`` when there is no Go credential or the endpoint fails,
+    so a usage outage can never break routing.
+    """
+    key = (key or read_go_key() or "").strip()
+    if not key:
+        return None
+    try:
+        payload = transport() if transport is not None else _request(USAGE_URL, key)
+    except (GoSubscriptionError, OSError, ValueError):
+        return None
+    return {"windows": usage_windows(payload)}
+
+
 def complete(body: dict, model: str) -> dict:
     """Buffered OpenAI completion preserving tools and tool-result messages.
 

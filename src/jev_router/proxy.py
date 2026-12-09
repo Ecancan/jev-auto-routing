@@ -247,14 +247,40 @@ def real_limits(ttl=120, providers=None):
     if _LIMIT_CACHE.get("key") == providers and now - _LIMIT_CACHE["ts"] < ttl:
         return _LIMIT_CACHE["data"]
     data = {}
+    # Claude subscription windows come from claude_usage (OAuth usage API);
+    # OpenCode Console Go models report through opencode.go's own usage endpoint
+    # (https://opencode.ai/inference/go/v1/usage); everything else still uses
+    # Hermes's fetch_account_usage. All of them fail open: a provider with no
+    # readable windows balances on ledger share + live 429 signals.
+    from . import claude_usage
+    from . import go_subscription
     try:
         from agent.account_usage import fetch_account_usage
     except ImportError:
         fetch_account_usage = None
     for provider in providers:
-        if fetch_account_usage is None:
-            break
         try:
+            if provider == "anthropic":
+                usage = claude_usage.fetch_oauth_usage()
+                if usage is not None:
+                    wins = [w for w in usage.get("windows", [])
+                            if w.get("scope", "account") == "account"]
+                    extra = usage.get("extra_usage") or {}
+                    if extra.get("used_percent") is not None:
+                        wins = wins + [{"label": "Extra usage",
+                                        "used_percent": extra["used_percent"],
+                                        "reset_at": None}]
+                    if wins:
+                        data[provider] = wins
+                continue
+            if provider in ("opencode-console", "opencode-go"):
+                usage = go_subscription.fetch_usage_windows()
+                wins = usage.get("windows", []) if isinstance(usage, dict) else []
+                if wins:
+                    data[provider] = wins
+                continue
+            if fetch_account_usage is None:
+                continue
             snap = fetch_account_usage(provider, read_only=True)
             if snap is not None and snap.available:
                 # Model-scoped windows (e.g. Claude "Opus week") cap one family, not the account.
@@ -576,7 +602,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not management.local_request(self):
             return self.send_json(403, {"error": {"message": "loopback host required"}})
-        if self.path.startswith("/api/") and management.get(self):
+        if self.path.startswith("/api/") and self.path != "/api/limits" and management.get(self):
             return
         if self.path == "/dashboard":
             return self.serve_dashboard_index()
@@ -594,6 +620,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, stats)
         if self.path == "/api/config":
             return self.send_json(200, self.get_config())
+        if self.path == "/api/limits":
+            cfg = self.get_config() or {}
+            providers = tuple((cfg.get("pool") or {}).get("target_share", {}).keys() or ("openai-codex",))
+            return self.send_json(200, real_limits(providers=providers))
         if self.path == "/api/integrations/status":
             return self.send_json(200, self.integrations_status())
         if self.path in ("/health", "/v1/models"):

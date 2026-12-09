@@ -61,9 +61,6 @@ SUBSCRIPTIONS = {
         "claude-haiku-5-5": ["anthropic/claude-haiku-5.5-20261007"],
     },
     "opencode-console": {
-        "opencode-go/claude-haiku-5-5": ["anthropic/claude-haiku-5.5-20261007"],
-        "opencode-go/gpt-6-luna": ["openai/gpt-6-luna-20260922"],
-        "opencode-go/gpt-5.6-luna": ["openai/gpt-5.6-luna-20260709"],
         "opencode-go/gemini-4-argon": ["google/gemini-4-argon-20261013"],
         "opencode-go/grok-4.7": ["x-ai/grok-4.7-20260916"],
         "opencode-go/glm-5.3": ["z-ai/glm-5.3-20260816", "z-ai/glm-5.3"],

@@ -70,6 +70,26 @@ def validate(cfg):
     if not isinstance(cfg.get('decision_model'), str) or not re.fullmatch(model_re, cfg['decision_model']):
         raise ValueError('invalid decision model')
     routed_providers = ('openrouter', 'openai-codex', 'anthropic', 'opencode-console', 'opencode-go', 'claude-code')
+
+    def _is_claude(model):
+        return 'claude' in model.lower()
+
+    def _is_gpt(model):
+        low = model.lower()
+        bare = low.split('/', 1)[-1]
+        return (bare.startswith('gpt-') or bare.startswith('gpt ')
+                or '/gpt-' in low or 'chatgpt' in low)
+
+    def _check_family(provider, model):
+        # Strict family routing (user rule): Claude models ONLY via the
+        # anthropic provider, GPT/ChatGPT models ONLY via openai-codex.
+        # No OpenRouter or OpenCode route may carry a Claude or GPT id:
+        # silently bill the wrong plan as the wrong family.
+        # The Claude Code worker (provider claude-code) is the Claude family too.
+        if provider not in ('anthropic', 'claude-code') and _is_claude(model):
+            raise ValueError('Claude models must use anthropic: ' + model)
+        if provider != 'openai-codex' and _is_gpt(model):
+            raise ValueError('GPT models must use openai-codex: ' + model)
     for name, route in cfg['routes'].items():
         candidates = route if isinstance(route, list) else [route]
         if name == 'subscription' and not candidates:
@@ -79,10 +99,11 @@ def validate(cfg):
                 raise ValueError('unsupported provider in route ' + name)
             if not isinstance(candidate.get('model'), str) or not re.fullmatch(model_re, candidate['model']):
                 raise ValueError('invalid model for ' + name)
+            _check_family(candidate['provider'], candidate['model'])
             if candidate['provider'] == 'openrouter' and '/' not in candidate['model']:
                 raise ValueError('OpenRouter requires vendor/model')
             if 'credential' in candidate and (not isinstance(candidate['credential'], str)
-                                               or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._\-]{0,99}', candidate['credential'])):
+                                              or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._\-]{0,99}', candidate['credential'])):
                 raise ValueError('invalid credential name for ' + name)
     if 'decision_backends' in cfg:
         backends = cfg['decision_backends']
@@ -93,6 +114,7 @@ def validate(cfg):
                 raise ValueError('unsupported provider in decision_backends')
             if not isinstance(backend.get('model'), str) or not re.fullmatch(model_re, backend['model']):
                 raise ValueError('invalid model in decision_backends')
+            _check_family(backend['provider'], backend['model'])
     if 'allowed_hosts' in cfg:
         hosts = cfg['allowed_hosts']
         if not isinstance(hosts, list) or len(hosts) > MAX_ALLOWED_HOSTS:

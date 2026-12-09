@@ -18,8 +18,8 @@ import urllib.request
 from pathlib import Path
 
 TIMEOUT = 8
-HELP = ("/routewise (son 24s) · /routewise 7d · /routewise 12h · /routewise modeller "
-        "(en çok kullanılan 8 model) · /routewise limitler · /routewise help")
+HELP = ("/routewise (son 24s) · /routewise 7d · /routewise 12h · /routewise models "
+        "(en çok kullanılan 8 model) · /routewise limits · /routewise help")
 
 
 def _home() -> Path:
@@ -98,6 +98,7 @@ def build(arg: str = "", opener=urllib.request.urlopen) -> str:
         return ("Routewise ayarı eksik: ROUTEWISE_STATUS_URL (veya $HERMES_HOME/routewise-status.json) "
                 "ve ROUTEWISE_REMOTE_API_KEY gerekli.")
     try:
+        # "models"/"limits" (older spellings "modeller"/"limitler" still accepted)
         if arg.startswith("limit"):
             return "\n".join(["Routewise — kota pencereleri"] + _limits_lines(_get(url, token, "/api/limits", opener)))
         hours = _window(arg)
@@ -112,7 +113,7 @@ def build(arg: str = "", opener=urllib.request.urlopen) -> str:
         return "Routewise ledger bulunamadı (sunucuda henüz kayıt yok)."
     hours = usage.get("hours", 24)
     label = f"{hours // 24}g" if hours % 24 == 0 else f"{hours}s"
-    out = [f"Routewise — son {label}" + (" · modeller" if by == "model" else "")]
+    out = [f"Routewise — son {label}" + (" · models" if by == "model" else "")]
     last = usage.get("last_success")
     if last:
         out.append("Son tamamlanan: %s / %s (%s)" % (last["provider"], last["model"],

@@ -326,7 +326,10 @@ def test_config_dir_env_and_default(monkeypatch, tmp_path):
 
 
 def test_repo_root_and_data_dir():
-    assert paths_mod.repo_root().name == "jev-auto"
+    # The checkout directory name is arbitrary (CI clones as the repo name);
+    # identify the root by its contents instead.
+    root = paths_mod.repo_root()
+    assert (root / "pyproject.toml").is_file() and (root / "src").is_dir()
     assert paths_mod.data_dir().name == "data"
 
 

@@ -10,8 +10,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from jev_router import management, proxy, router
-from jev_router.evolution import classifier, store
+from routewise import management, proxy, router
+from routewise.evolution import classifier, store
 
 SYNTHETIC_TRANSCRIPT_TEXT = "this is a totally invented synthetic transcript sentence for leak detection"
 

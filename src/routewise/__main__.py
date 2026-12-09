@@ -1,4 +1,4 @@
-"""Console entry point: ``jev-router`` (serve by default)."""
+"""Console entry point: ``routewise`` (serve by default)."""
 from __future__ import annotations
 
 import sys

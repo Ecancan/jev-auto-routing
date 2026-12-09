@@ -1,0 +1,5 @@
+name: routewise
+kind: model-provider
+version: 0.2.0
+description: Local OpenAI-compatible Routewise provider that keeps auto visible.
+author: Local

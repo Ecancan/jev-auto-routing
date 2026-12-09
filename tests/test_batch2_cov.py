@@ -13,12 +13,12 @@ from unittest import mock
 
 import pytest
 
-import jev_router.install as install_mod
-import jev_router.ledger as ledger_mod
-import jev_router.matrix_refresh as matrix_refresh_mod
-import jev_router.go_subscription as go_mod
-import jev_router.setup_token as setup_token_mod
-from jev_router.go_subscription import GoSubscriptionError
+import routewise.install as install_mod
+import routewise.ledger as ledger_mod
+import routewise.matrix_refresh as matrix_refresh_mod
+import routewise.go_subscription as go_mod
+import routewise.setup_token as setup_token_mod
+from routewise.go_subscription import GoSubscriptionError
 
 
 # --------------------------------------------------------------------------- #
@@ -58,7 +58,7 @@ def test_install_opencode_branch(monkeypatch, tmp_path):
     monkeypatch.setattr(install_mod, "ROOT", tmp_path)
     install_mod.main(["--opencode"])
     cfg = json.loads(cfg_path.read_text())
-    assert cfg["providers"]["jev-auto"]["name"] == "Jev Auto"
+    assert cfg["providers"]["routewise"]["name"] == "Routewise"
     assert cfg["plugins"] == [{"package": "other"}]
 
 

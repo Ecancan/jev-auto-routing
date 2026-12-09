@@ -181,7 +181,7 @@ def status(handler):
         'openai-codex': {'configured': codex_ok, 'verified': codex_ok, 'state': 'cli_verified' if codex_ok else 'unverified', 'access_mode': 'subscription', 'routed': True, 'note': 'Hermes auxiliary adapter dependency; auth status is not inference verification.'},
         'claude-subscription': {'configured': native is True, 'verified': native is True, 'state': 'cli_verified' if native else 'cli_error' if claude and claude.returncode != 0 else 'unverified' if claude else 'unavailable', 'access_mode': 'subscription', 'routed': False, 'note': ('Native CLI auth available. ' if claude_supports_auth else 'Installed CLI is missing, incompatible, or too old for auth status; update native Claude Code. ') + 'Official experimental DirectSDK exists (Hermes >=0.21.4); this router bridge is not implemented/selectable. Third-party calls may draw paid extra usage. No plugin installed or defaults changed.'},
         'hermes-gateway': {'state': 'launchd_running' if gateway and gateway.returncode == 0 and 'Gateway is supervised by launchd (PID ' in gateway.stdout else 'unverified', 'verified': bool(gateway and gateway.returncode == 0 and 'Gateway is supervised by launchd (PID ' in gateway.stdout), 'note': 'Read-only launchd process status; no restart. This is not an inference health check.'},
-        'opencode': {'state': 'model_registered' if models and models.returncode == 0 and 'jev-auto/auto' in models.stdout else 'unverified', 'verified': bool(models and models.returncode == 0 and 'jev-auto/auto' in models.stdout), 'note': 'Model registration only; not a live inference check.'},
+        'opencode': {'state': 'model_registered' if models and models.returncode == 0 and 'routewise/auto' in models.stdout else 'unverified', 'verified': bool(models and models.returncode == 0 and 'routewise/auto' in models.stdout), 'note': 'Model registration only; not a live inference check.'},
     }
 
 
@@ -273,7 +273,7 @@ def authorized(h):
         return True
     try:
         cookie = SimpleCookie(h.headers.get('Cookie', ''))
-        session = cookie.get('jev_session')
+        session = cookie.get('rw_session')
         return bool(session and SESSIONS.get(session.value, 0) > time.time())
     except Exception:
         return False
@@ -316,13 +316,13 @@ def post(h, body):
             SESSIONS[token] = now + 3600
         h.send_response(200)
         secure = '' if strict_loopback(h) else '; Secure'
-        h.send_header('Set-Cookie', 'jev_session=' + token + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600' + secure)
+        h.send_header('Set-Cookie', 'rw_session=' + token + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600' + secure)
         h.send_header('Content-Length', '2'); h.send_header('Content-Type', 'application/json'); h.send_header('Cache-Control', 'no-store')
         h.end_headers(); h.wfile.write(b'{}'); return True
     if h.path == '/api/logout':
         from http.cookies import SimpleCookie
         cookie = SimpleCookie(h.headers.get('Cookie', ''))
-        session = cookie.get('jev_session')
+        session = cookie.get('rw_session')
         if session:
             SESSIONS.pop(session.value, None)
         h.send_json(200, {'status':'signed_out'}); return True

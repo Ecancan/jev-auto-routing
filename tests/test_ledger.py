@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from jev_router import ledger, router
+from routewise import ledger, router
 
 
 class LedgerTests(unittest.TestCase):
@@ -25,7 +25,7 @@ class LedgerTests(unittest.TestCase):
             self.assertAlmostEqual(report["totals"]["known_cost"], 0.005)
             self.assertEqual(report["totals"]["input_tokens"], 1205)
             self.assertEqual(report["recent"][0]["cost_basis"], "subscription")
-            self.assertEqual(os.stat(Path(temp) / "jev-auto-usage.sqlite3").st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(Path(temp) / "routewise-usage.sqlite3").st_mode & 0o777, 0o600)
             self.assertTrue(report["daily"])
 
     def test_decisions_expose_reported_usage_without_prompt_to_ledger(self):

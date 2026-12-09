@@ -1,7 +1,7 @@
 import io
 import urllib.error
 import pytest
-from jev_router import go_subscription as go
+from routewise import go_subscription as go
 
 @pytest.mark.parametrize('bad', [{}, {'status': 'limited', 'percent': 0}, {'status': 'ok', 'percent': 100}, {'status': 'ok', 'percent': True}, {'status': 'ok', 'percent': float('nan')}])
 def test_invalid_allowance_never_reaches_inference(monkeypatch, bad):

@@ -12,7 +12,7 @@ export default defineConfig({
   plugins: [react()],
   base: '/dashboard/',
   build: {
-    outDir: '../src/jev_router/data/dashboard',
+    outDir: '../src/routewise/data/dashboard',
     emptyOutDir: true,
     assetsDir: 'assets',
   },

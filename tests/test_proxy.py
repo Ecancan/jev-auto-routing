@@ -3,8 +3,8 @@ import json
 import unittest
 from unittest.mock import patch
 
-from jev_router import proxy, router
-from jev_router import claude_usage, go_subscription
+from routewise import proxy, router
+from routewise import claude_usage, go_subscription
 
 
 def _hermes_agent_available() -> bool:
@@ -66,7 +66,7 @@ class ProxyTests(unittest.TestCase):
 
     def test_explicit_session_header_is_used(self):
         body = {"messages": [{"role": "user", "content": "a"}]}
-        self.assertEqual(proxy.session_key(body, {"X-Jev-Session": "distinct"}), "distinct")
+        self.assertEqual(proxy.session_key(body, {"X-Routewise-Session": "distinct"}), "distinct")
 
     def test_run_subscription_fails_over_on_quota_error(self):
         cfg = {**self.cfg, "routes": {**self.cfg["routes"], "subscription": [
@@ -134,7 +134,7 @@ class PoolProxyTests(unittest.TestCase):
     """Pool routing with every network/disk dependency mocked."""
 
     def setUp(self):
-        from jev_router import pool
+        from routewise import pool
         pool._RECENT.clear()
         base = router.read_config()
         # Machine-independent: the fixture matrix uses these three providers whatever routes.json says.

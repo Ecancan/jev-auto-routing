@@ -1,6 +1,6 @@
 import unittest
 
-from jev_router.evolution.classifier import classify_first_answer, RUBRIC_VERSION
+from routewise.evolution.classifier import classify_first_answer, RUBRIC_VERSION
 
 
 class ClassifierTests(unittest.TestCase):

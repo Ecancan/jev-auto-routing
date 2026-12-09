@@ -50,7 +50,7 @@ test.describe('dashboard', () => {
   test('overview renders with seeded data, no console/CSP errors', async ({ page }) => {
     const problems = trackPageHealth(page)
     await page.goto('/dashboard')
-    await expect(page.getByRole('heading', { name: /Jev Auto/ })).toBeVisible()
+    await expect(page.getByRole('heading', { name: /Routewise/ })).toBeVisible()
     await expect(page.getByText('Loading statistics…')).toHaveCount(0, { timeout: 10_000 })
 
     // Seeded ledger has >0 calls; the metric card must reflect real server data.

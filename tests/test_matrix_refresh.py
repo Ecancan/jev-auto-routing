@@ -1,13 +1,13 @@
 """Lazy matrix refresh: 24h staleness gate, single-flight, stamp persistence.
 
-These tests use an injected build_fn and a temp JEV_ROUTER_VAR_DIR (see
+These tests use an injected build_fn and a temp ROUTEWISE_VAR_DIR (see
 conftest) so no network or real build is involved.
 """
 import time
 
 import pytest
 
-from jev_router import matrix_refresh
+from routewise import matrix_refresh
 
 
 def _reset():
@@ -17,7 +17,7 @@ def _reset():
 
 @pytest.fixture(autouse=True)
 def _clean(tmp_path, monkeypatch):
-    monkeypatch.setenv("JEV_ROUTER_VAR_DIR", str(tmp_path))
+    monkeypatch.setenv("ROUTEWISE_VAR_DIR", str(tmp_path))
     _reset()
     yield
     _reset()

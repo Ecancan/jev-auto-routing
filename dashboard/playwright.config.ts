@@ -29,7 +29,7 @@ export default defineConfig({
     env: {
       ...process.env,
       HERMES_HOME: FIXTURE_HOME,
-      JEV_ROUTER_VAR_DIR: FIXTURE_VAR,
+      ROUTEWISE_VAR_DIR: FIXTURE_VAR,
       PYTHONPATH: SRC_DIR,
       E2E_PORT: String(PORT),
     },

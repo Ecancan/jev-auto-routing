@@ -4,7 +4,7 @@ import pytest
 
 
 def test_complete_fails_with_actionable_policy_error():
-    from jev_router.claude_subscription import (
+    from routewise.claude_subscription import (
         ClaudeSubscriptionUnsupportedError,
         complete,
     )
@@ -32,7 +32,7 @@ def test_rejection_preserves_tool_payload_without_side_effects(monkeypatch, mode
     import socket
     import subprocess
 
-    from jev_router.claude_subscription import (
+    from routewise.claude_subscription import (
         ClaudeSubscriptionUnsupportedError,
         complete,
     )
@@ -76,7 +76,7 @@ def test_rejection_preserves_tool_payload_without_side_effects(monkeypatch, mode
 
 
 def test_rejection_does_not_inspect_untrusted_payload_or_model():
-    from jev_router.claude_subscription import (
+    from routewise.claude_subscription import (
         ClaudeSubscriptionUnsupportedError,
         complete,
     )

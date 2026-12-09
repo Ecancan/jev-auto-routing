@@ -1,6 +1,6 @@
 import unittest
 
-from jev_router.evolution import metrics
+from routewise.evolution import metrics
 
 
 def _row(provider, model, workload, label, ts, positive_reasoning=False):

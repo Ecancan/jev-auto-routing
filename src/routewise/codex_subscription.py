@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OpenAI Codex subscription adapter for Jev router.
+OpenAI Codex subscription adapter for Routewise.
 
 Uses the installed codex-cli app-server, which automatically loads OAuth tokens
 from the Codex config directory. Sends a single turn to the native provider
@@ -124,7 +124,7 @@ def complete(body: dict, model: str) -> dict:
     try:
         # Negotiate capabilities.
         server.request('initialize', {
-            'clientInfo': {'name': 'jev_router', 'version': '0.3.0'},
+            'clientInfo': {'name': 'routewise', 'version': '0.3.0'},
             'capabilities': {'experimentalApi': True}
         })
         # Refresh token to ensure live account.
@@ -272,7 +272,7 @@ def fetch_catalog(fallback):
     server = _Server()
     try:
         server.request('initialize', {
-            'clientInfo': {'name': 'jev_router', 'version': '0.3.0'},
+            'clientInfo': {'name': 'routewise', 'version': '0.3.0'},
             'capabilities': {'experimentalApi': True}})
         rows = server.request('model/list', {}).get('data', [])
     finally:

@@ -6,7 +6,7 @@ record of the earlier design.
 
 Why retired: switching the real model per turn made the visible model identity
 change, so "Auto" could not stay selected. The active design is a loopback
-OpenAI-compatible provider (`src/jev_router/proxy.py`) that keeps the host bound
+OpenAI-compatible provider (`src/routewise/proxy.py`) that keeps the host bound
 to `auto` and decides at the HTTP boundary.
 
 | File | Was |
@@ -16,4 +16,4 @@ to `auto` and decides at the HTTP boundary.
 | `hermes_auto.py` | standalone CLI loop that routed then launched `hermes chat` |
 
 `hermes_auto.py` still works as a one-off CLI (`python legacy/hermes_auto.py -q ...`)
-but `jev-router route` replaces it.
+but `routewise route` replaces it.

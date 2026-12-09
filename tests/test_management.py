@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from jev_router import management, ledger, proxy, router
+from routewise import management, ledger, proxy, router
 
 
 class ManagementHTTPTests(unittest.TestCase):
@@ -70,7 +70,7 @@ class ManagementHTTPTests(unittest.TestCase):
         self.handler.cfg = {**self.handler.cfg, 'allowed_hosts': hosts}
 
     def test_allowed_host_is_exact_https_only_and_wildcards_are_rejected(self):
-        name = 'jev-mac.tail1234.ts.net'
+        name = 'rw-mac.tail1234.ts.net'
         self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': name})[0], 403)
         self._set_hosts([name])
         self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': name})[0], 200)
@@ -85,21 +85,21 @@ class ManagementHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('/api/config', headers={'Host': name})[0], 200)
 
     def test_allowed_hosts_can_only_be_edited_from_loopback_and_are_validated(self):
-        name = 'jev-mac.tail1234.ts.net'
+        name = 'rw-mac.tail1234.ts.net'
         self._set_hosts([name])
         code, _, _ = self.request('/api/config', {'allowed_hosts': ['other.tail1234.ts.net']}, headers={'Host': name})
         self.assertEqual(code, 403)
         self.assertEqual(self.handler.cfg['allowed_hosts'], [name])
         for bad in (['*.ts.net'], ['10.0.0.1'], ['HOST.ts.net'], ['a.ts.net:443'], ['a.ts.net', 'a.ts.net'], 'a.ts.net', ['nodots'], ['a' * 64 + '.ts.net'], ['x%d.ts.net' % i for i in range(21)]):
             self.assertEqual(self.request('/api/config', {'allowed_hosts': bad})[0], 400, bad)
-        code, data, _ = self.request('/api/config', {'allowed_hosts': [name, 'jev-earth.tail1234.ts.net']})
+        code, data, _ = self.request('/api/config', {'allowed_hosts': [name, 'rw-earth.tail1234.ts.net']})
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(self.handler.config_path.read_text())['allowed_hosts'], [name, 'jev-earth.tail1234.ts.net'])
+        self.assertEqual(json.loads(self.handler.config_path.read_text())['allowed_hosts'], [name, 'rw-earth.tail1234.ts.net'])
         self.assertEqual(self.request('/api/config', {'allowed_hosts': []})[0], 200)
         self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': name})[0], 403)
 
     def test_session_cookie_is_secure_only_on_allowed_host(self):
-        name = 'jev-mac.tail1234.ts.net'
+        name = 'rw-mac.tail1234.ts.net'
         self._set_hosts([name])
         _, _, local = self.request('/api/session', {'token': self.handler.local_token}, auth=False)
         self.assertNotIn('Secure', local['Set-Cookie'])
@@ -277,7 +277,7 @@ class ManagementHTTPTests(unittest.TestCase):
 class MigrationAndUsageTests(unittest.TestCase):
     def test_old_schema_rows_preserved_and_old_signature_supported(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {'HERMES_HOME':temp}):
-            path = Path(temp)/'jev-auto-usage.sqlite3'
+            path = Path(temp)/'routewise-usage.sqlite3'
             db = sqlite3.connect(path)
             db.execute('CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER, session TEXT, kind TEXT, provider TEXT, model TEXT, workload TEXT, status TEXT, input_tokens INTEGER, output_tokens INTEGER, cost_usd REAL, cost_basis TEXT)')
             db.execute("INSERT INTO events VALUES (1,1,'old','inference','openrouter','old/model','general','complete',1,2,.2,'reported')")

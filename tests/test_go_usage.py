@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from jev_router import go_subscription as go
+from routewise import go_subscription as go
 
 
 def test_usage_windows_parses_rolling_weekly_monthly():

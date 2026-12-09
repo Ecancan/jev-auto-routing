@@ -8,7 +8,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from jev_router import claude_usage
+from routewise import claude_usage
 
 
 def _fake_opener(payload, capture=None):
@@ -109,7 +109,7 @@ class AdminApiTests(unittest.TestCase):
 
 class RealLimitsWiringTests(unittest.TestCase):
     def test_anthropic_windows_come_from_claude_usage_not_hermes(self):
-        from jev_router import proxy
+        from routewise import proxy
 
         proxy._LIMIT_CACHE.update(ts=0.0, data={}, key=None)
         fake = {"windows": [
@@ -118,7 +118,7 @@ class RealLimitsWiringTests(unittest.TestCase):
                     {"label": "Opus week", "used_percent": 99.0,
                      "reset_at": 123.0, "scope": "model"}],
                 "extra_usage": {"used_percent": 10.0}}
-        with patch("jev_router.claude_usage.fetch_oauth_usage", return_value=fake) as mocked, \
+        with patch("routewise.claude_usage.fetch_oauth_usage", return_value=fake) as mocked, \
                 patch("sys.modules", {}):
             data = proxy.real_limits(ttl=0, providers=("anthropic",))
         mocked.assert_called_once()

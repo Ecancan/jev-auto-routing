@@ -4,8 +4,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from jev_router import ledger
-from jev_router.evolution import linkage
+from routewise import ledger
+from routewise.evolution import linkage
 
 
 class LinkageSchemaTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class LinkageSchemaTests(unittest.TestCase):
                           {"prompt_tokens": 1, "completion_tokens": 1}, "subscription")
             ledger.record("new", "inference", "openrouter", "m2", "coding", "complete",
                           {"cost": 0.002}, "reported", turn_id="t2")
-            db_path = Path(temp) / "jev-auto-usage.sqlite3"
+            db_path = Path(temp) / "routewise-usage.sqlite3"
             self.assertTrue(db_path.is_file())
             with ledger.connect() as db:
                 rows = db.execute("SELECT session, turn_id FROM events ORDER BY id").fetchall()

@@ -15,11 +15,11 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from jev_router import management, paths, proxy, router
+from routewise import management, paths, proxy, router
 
 
 class DashboardHTTPTests(unittest.TestCase):
-    """Exercises the real shipped build (src/jev_router/data/dashboard)."""
+    """Exercises the real shipped build (src/routewise/data/dashboard)."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

@@ -2,7 +2,7 @@
 
 Anthropic permits users to sign into the unmodified Claude Code binary,
 including when hosted by another product. That is not permission to reuse its
-OAuth credentials in Jev's OpenAI-compatible inference proxy. OpenCode's
+OAuth credentials in Routewise's OpenAI-compatible inference proxy. OpenCode's
 Claude Agent integration runs Claude Code itself; it is not an API transport
 that preserves an arbitrary Chat Completions tool loop. This module does not
 launch that agent or pretend its output is an OpenAI completion.
@@ -39,13 +39,13 @@ def complete(body: Any, model: Union[str, None]) -> NoReturn:
     Callers must propagate the error, not retry it on a metered provider.
     """
     raise ClaudeSubscriptionUnsupportedError(
-        "Claude subscription inference is unsupported in Jev's standalone "
+        "Claude subscription inference is unsupported in Routewise's standalone "
         "OpenAI-compatible proxy. Anthropic does not permit third-party "
         "subscription credential routing. Use the unmodified Claude Code "
         "binary with your own Anthropic sign-in, or OpenCode's documented "
         "Claude Agent integration (which runs Claude Code); these are native "
         "agent workflows, not a replacement Chat Completions transport. "
-        "Disable this Jev route, or obtain Anthropic approval for a supported "
+        "Disable this Routewise route, or obtain Anthropic approval for a supported "
         "integration. No tokens are read or reused; no metered fallback is "
         "performed. See https://code.claude.com/docs/en/legal-and-compliance"
         "#authentication-and-credential-use and "

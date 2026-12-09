@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from jev_router import go_subscription as go
+from routewise import go_subscription as go
 
 OK_USAGE = {"usage": {n: {"status": "ok", "percent": 0} for n in ("rolling", "weekly", "monthly")}}
 
@@ -26,7 +26,7 @@ def fake_cli(tmp_path, payload, code=0):
 
 
 def test_console_token_read_and_cached(tmp_path, monkeypatch):
-    monkeypatch.setenv("JEV_GO_CONSOLE", "1")
+    monkeypatch.setenv("ROUTEWISE_GO_CONSOLE", "1")
     monkeypatch.setenv("OPENCODE_CONSOLE_CLI", fake_cli(tmp_path, {"access_token": "console-fixture", "expires_in": 9999}))
     assert go.console_token() == "console-fixture"
     monkeypatch.setenv("OPENCODE_CONSOLE_CLI", "/nonexistent")
@@ -35,9 +35,9 @@ def test_console_token_read_and_cached(tmp_path, monkeypatch):
 
 def test_console_disabled_or_failing(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENCODE_CONSOLE_CLI", fake_cli(tmp_path, {"access_token": "x"}))
-    monkeypatch.setenv("JEV_GO_CONSOLE", "0")
+    monkeypatch.setenv("ROUTEWISE_GO_CONSOLE", "0")
     assert go.console_token() is None
-    monkeypatch.setenv("JEV_GO_CONSOLE", "1")
+    monkeypatch.setenv("ROUTEWISE_GO_CONSOLE", "1")
     monkeypatch.setenv("OPENCODE_CONSOLE_CLI", fake_cli(tmp_path, {"error": "not signed in"}, code=1))
     assert go.console_token() is None
 

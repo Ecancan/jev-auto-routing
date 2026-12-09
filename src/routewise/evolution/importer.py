@@ -1,7 +1,7 @@
 """Offline, opt-in historical importer: Hermes session storage -> outcomes.
 
 Never run automatically and never run by the live service -- this module
-has no effect until its CLI (``python -m jev_router.evolution.importer``) is
+has no effect until its CLI (``python -m routewise.evolution.importer``) is
 invoked by a human. It only ever opens the Hermes session database
 READ-ONLY (``sqlite3`` URI ``mode=ro``); it never writes to or deletes from
 that database.
@@ -17,7 +17,7 @@ with the wrong table name fails loudly (sqlite ``OperationalError``), it
 never silently reports zero coverage as if that were a real result.
 
 Turn-id derivation: stage 1's ``proxy.py`` threads an opaque ``turn_id``
-(from the caller's ``X-Jev-Turn`` header, when sent) onto every ledger row
+(from the caller's ``X-Routewise-Turn`` header, when sent) onto every ledger row
 for one HTTP call. The feasibility doc's documented contract is that an
 opted-in Hermes session SHOULD send a value "derived from the
 platform_message_id it is about to persist for the delivered answer". No
@@ -25,7 +25,7 @@ Hermes-side change exists yet (stage 1, carried forward) to actually send
 that header, so this importer assumes the straightforward derivation,
 turn_id == platform_message_id verbatim, and documents it as exactly that:
 an assumption, not a discovery. Until Hermes is wired to send
-``X-Jev-Turn``, real-world dry runs against a live ledger will legitimately
+``X-Routewise-Turn``, real-world dry runs against a live ledger will legitimately
 report low/zero join coverage -- that is an honest result of the stated
 blocker, not a bug in this module. See
 ~/.hermes/cache/scratch/jev-evolution-stage2-blockers.md.
@@ -234,7 +234,7 @@ def run_reset() -> ImportReport:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        prog="python -m jev_router.evolution.importer",
+        prog="python -m routewise.evolution.importer",
         description="Offline, opt-in importer: Hermes sessions -> outcomes (never auto-run).",
     )
     parser.add_argument("--sessions-db", help="path to the Hermes session sqlite database (required unless --reset)")

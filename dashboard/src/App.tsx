@@ -198,7 +198,7 @@ export default function App() {
         <div>
           <div className="eyebrow">Local provider / telemetry</div>
           <h1>
-            Jev Auto<span className="accent-dot">.</span> Routing ledger
+            Routewise<span className="accent-dot">.</span> Routing ledger
           </h1>
           <p className="text-secondary">
             The model <code>auto</code> stays visible in Hermes and OpenCode. This page shows what was actually

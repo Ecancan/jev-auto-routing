@@ -5,14 +5,14 @@ The checked-in example enables `subscription_pool`. A client's visible model rem
 ```mermaid
 flowchart LR
     subgraph Client["Client on the same machine"]
-        H["Hermes / MarsAgent<br/>provider jev-auto, model auto"]
-        O["OpenCode<br/>jev-auto/auto"]
+        H["Hermes / MarsAgent<br/>provider routewise, model auto"]
+        O["OpenCode<br/>routewise/auto"]
     end
 
     H -->|"OpenAI Chat Completions + local bearer token"| P
     O -->|"OpenAI Chat Completions + local bearer token"| P
 
-    subgraph Router["Jev Auto · 127.0.0.1:8766"]
+    subgraph Router["Routewise · 127.0.0.1:8766"]
         P["HTTP proxy<br/>authenticate request"]
         D["Decision backends<br/>Jev classification"]
         C["Candidate pool<br/>capability matrix · account limits ·<br/>usage share · credential health"]
@@ -49,10 +49,10 @@ flowchart TD
     G --> H{"Health and models endpoints respond?"}
     H -->|"No"| T["Inspect listener, port, policy, and logs<br/>without exposing credentials"]
     T --> G
-    H -->|"Yes"| I{"Real jev-auto/auto completion succeeds?"}
+    H -->|"Yes"| I{"Real routewise/auto completion succeeds?"}
     I -->|"No"| U["Check upstream auth, model matrix,<br/>decision backend, quota, and failover"]
     U --> G
-    I -->|"Yes"| V["Select hermes-auto in Hermes<br/>or jev-auto/auto in OpenCode"]
+    I -->|"Yes"| V["Select hermes-auto in Hermes<br/>or routewise/auto in OpenCode"]
     V --> W["Installation verified<br/>default model changed only by explicit selection"]
 ```
 
@@ -65,8 +65,8 @@ legacy single-file dashboard when the build is absent.
 
 ```mermaid
 flowchart TD
-    Dev["dashboard/ source<br/>React + TypeScript + Vite"] -->|"npm run build"| Build["src/jev_router/data/dashboard/<br/>index.html + hashed assets/ (committed)"]
-    Build -->|"pyproject.toml package-data"| Wheel["Installed jev_router package<br/>(no Node at runtime)"]
+    Dev["dashboard/ source<br/>React + TypeScript + Vite"] -->|"npm run build"| Build["src/routewise/data/dashboard/<br/>index.html + hashed assets/ (committed)"]
+    Build -->|"pyproject.toml package-data"| Wheel["Installed routewise package<br/>(no Node at runtime)"]
 
     Req["GET /dashboard or /dashboard/assets/*"] --> Chk{"Build dir present?"}
     Chk -->|"yes"| React["Serve React index.html / asset<br/>script-src 'self', no unsafe-inline<br/>index: no-store · assets: immutable"]
@@ -84,8 +84,8 @@ Detail and the full `/api/*` contract: [docs/README-dashboard.md](README-dashboa
 
 ## Configuration boundaries
 
-- `src/jev_router/data/routes.example.json` is the tracked default policy.
+- `src/routewise/data/routes.example.json` is the tracked default policy.
 - `var/routes.json` is machine policy and is ignored by Git. If absent, the shipped example is read.
 - `var/capability_matrix.json` is generated locally. The default pool requires it for model ranking; do not treat a checked-in example as machine-specific benchmark evidence.
-- The proxy token lives in `$HERMES_HOME/jev-auto-token`. Upstream OAuth and API credentials remain in their provider-managed stores.
+- The proxy token lives in `$HERMES_HOME/routewise-token`. Upstream OAuth and API credentials remain in their provider-managed stores.
 - Routing recommendations about delegation (`direct`, `single`, `parallel`) do not themselves spawn agents. The client harness controls delegation.

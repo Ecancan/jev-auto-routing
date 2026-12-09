@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from jev_router import catalog, proxy, router
+from routewise import catalog, proxy, router
 
 
 class ModelSelectionTests(unittest.TestCase):

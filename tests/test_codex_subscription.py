@@ -11,7 +11,7 @@ def test_complete_uses_native_subscription_and_returns_chat_completion():
     The adapter must start an ephemeral thread, preserve dynamic tools,
     and produce an OpenAI‑compatible dict.
     """
-    from jev_router.codex_subscription import complete
+    from routewise.codex_subscription import complete
 
     class MockServer:
         calls = []
@@ -58,8 +58,8 @@ def test_complete_uses_native_subscription_and_returns_chat_completion():
     mock_cls = Mock(spec=MockServer)
     mock_cls.side_effect = MockServer
 
-    import jev_router.codex_subscription as codex
-    with patch.object(codex, '_Server', mock_cls), patch('jev_router.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
+    import routewise.codex_subscription as codex
+    with patch.object(codex, '_Server', mock_cls), patch('routewise.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
         result = complete(
             {'messages': [{'role': 'user', 'content': 'Hi'}]},
             'gpt-5.4-mini'
@@ -69,7 +69,7 @@ def test_complete_uses_native_subscription_and_returns_chat_completion():
     inst = MockServer.calls[0]
     assert inst.requests[:2] == [
         ('initialize', {
-            'clientInfo': {'name': 'jev_router', 'version': '0.3.0'},
+            'clientInfo': {'name': 'routewise', 'version': '0.3.0'},
             'capabilities': {'experimentalApi': True}
         }),
         ('account/read', {'refreshToken': True})
@@ -93,7 +93,7 @@ def test_complete_uses_native_subscription_and_returns_chat_completion():
 
 
 def test_complete_without_dynamic_tools():
-    from jev_router.codex_subscription import _tools_from_body
+    from routewise.codex_subscription import _tools_from_body
     assert _tools_from_body({'messages': []}) == []
     assert _tools_from_body({'tools': None}) == []
     assert _tools_from_body({'tools': [{'function': {'name': 'search', 'description': '', 'parameters': {}}}]}) == [
@@ -102,7 +102,7 @@ def test_complete_without_dynamic_tools():
 
 
 def test_system_messages_extraction():
-    from jev_router.codex_subscription import _system_messages_from_body
+    from routewise.codex_subscription import _system_messages_from_body
     assert _system_messages_from_body({'messages': []}) == ''
     body = {'messages': [
         {'role': 'system', 'content': 'You are a helpful assistant.'},
@@ -116,7 +116,7 @@ def test_works_with_tool_calls():
     """
     A turn that contains toolCall items (Codex dynamic tools) is translated correctly.
     """
-    import jev_router.codex_subscription as codex
+    import routewise.codex_subscription as codex
     import json
 
     body = {
@@ -153,7 +153,7 @@ def test_works_with_tool_calls():
         def wait_for(self, m): return self.queue.pop(0)['params']
         def close(self): pass
 
-    with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('jev_router.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
+    with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('routewise.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
         result = codex.complete(body, 'gpt-5.4-mini')
     # The adapter should still return a choice (no assistant text, but tool_calls).
     choice = result['choices'][0]
@@ -166,7 +166,7 @@ def test_works_with_tool_calls():
 
 
 def test_raises_on_unsupported_account_type():
-    import jev_router.codex_subscription as codex
+    import routewise.codex_subscription as codex
 
     class MockServer:
         def request(self, method, params):
@@ -176,13 +176,13 @@ def test_raises_on_unsupported_account_type():
         def wait_for(self, method): raise TimeoutError
         def close(self): pass
 
-    with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('jev_router.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
+    with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('routewise.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
         with pytest.raises(RuntimeError, match='subscription'):
             codex.complete({'messages': []}, 'test')
 
 
 def test_fails_without_user_message():
-    import jev_router.codex_subscription as codex
+    import routewise.codex_subscription as codex
 
     class MockServer:
         def request(self, m, p):
@@ -196,6 +196,6 @@ def test_fails_without_user_message():
         def wait_for(self, m): raise TimeoutError
         def close(self): pass
 
-    with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('jev_router.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
+    with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('routewise.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
         with pytest.raises(ValueError, match='No user message'):
             codex.complete({'messages': []}, 'gpt-5.4-mini')

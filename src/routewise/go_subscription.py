@@ -38,7 +38,7 @@ def _request(url, key, body=None):
     # Fixed destinations only; never forward a bearer credential on redirects.
     if url not in (USAGE_URL, COMPLETIONS_URL):
         raise GoSubscriptionError("Unapproved Go endpoint")
-    headers = {"Authorization": "Bearer " + key, "User-Agent": "jev-router/0.3.0", "Content-Type": "application/json"}
+    headers = {"Authorization": "Bearer " + key, "User-Agent": "routewise/0.3.0", "Content-Type": "application/json"}
     if body is not None:
         # Stable over tool continuations: the opening message remains unchanged.
         opening = body.get("messages", [])[:1]
@@ -198,8 +198,8 @@ def console_token():
 
     On the Go endpoint it bills the workspace's Go plan (response
     usage.opencode.billing_source == "go"); balance/byok billing is still
-    rejected by complete(). Set JEV_GO_CONSOLE=0 to disable."""
-    if os.environ.get("JEV_GO_CONSOLE", "1") == "0":
+    rejected by complete(). Set ROUTEWISE_GO_CONSOLE=0 to disable."""
+    if paths.env("ROUTEWISE_GO_CONSOLE", "1") == "0":
         return None
     if _CONSOLE["token"] and time.time() < _CONSOLE["expires"]:
         return _CONSOLE["token"]
@@ -207,7 +207,7 @@ def console_token():
     if not cli:
         return None
     try:
-        out = subprocess.run([cli, "token", "--json", "--harness", "jev-router/0.3.0"],
+        out = subprocess.run([cli, "token", "--json", "--harness", "routewise/0.3.0"],
                              capture_output=True, text=True, timeout=30)
         text = out.stdout.strip()
         data = json.loads(text.splitlines()[-1]) if out.returncode == 0 and text else {}

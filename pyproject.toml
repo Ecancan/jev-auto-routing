@@ -3,14 +3,14 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "jev-router"
+name = "routewise"
 version = "0.3.0"
-description = "Loopback OpenAI-compatible provider that keeps `auto` visible while Jev routes upstream"
+description = "Self-hosted OpenAI-compatible LLM router that spreads requests across Codex, Claude Code, OpenCode Go subscriptions and OpenRouter behind one `auto` model"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "Ecancan" }]
-keywords = ["llm", "router", "openrouter", "jev", "hermes", "opencode"]
+keywords = ["llm", "llm-router", "openai-compatible", "openrouter", "codex", "claude-code", "opencode", "hermes", "self-hosted", "tailscale"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
@@ -26,10 +26,10 @@ dependencies = []
 dev = ["pytest>=8", "pytest-cov>=5"]
 
 [project.scripts]
-jev-router = "jev_router.cli:main"
+routewise = "routewise.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/Ecancan/jev-auto-routing"
+Homepage = "https://github.com/Ecancan/routewise"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
@@ -39,16 +39,16 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-jev_router = ["data/*.json", "data/*.html", "data/*.md", "data/dashboard/*", "data/dashboard/assets/*"]
+routewise = ["data/*.json", "data/*.html", "data/*.md", "data/dashboard/*", "data/dashboard/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-q"
-filterwarnings = ["error::DeprecationWarning:jev_router.*"]
+filterwarnings = ["error::DeprecationWarning:routewise.*"]
 
 [tool.coverage.run]
-source = ["jev_router"]
+source = ["routewise"]
 branch = true
 
 [tool.coverage.report]

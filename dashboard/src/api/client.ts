@@ -87,8 +87,9 @@ export const api = {
   stats(): Promise<StatsResponse> {
     return call('/api/stats')
   },
-  limits(): Promise<LimitsResponse> {
-    return call('/api/limits')
+  limits(opts?: { refresh?: boolean }): Promise<LimitsResponse> {
+    const qs = opts?.refresh ? '?refresh=1' : ''
+    return call(`/api/limits${qs}`)
   },
   config(): Promise<RouterConfig> {
     return call('/api/config')

@@ -35,3 +35,4 @@ artifacts/
 *.bak*
 *.orig
 *.swp
+pr-body.md

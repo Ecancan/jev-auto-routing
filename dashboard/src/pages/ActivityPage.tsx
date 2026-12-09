@@ -264,7 +264,7 @@ function ClientsPanel({
           />
           <span className="font-medium">Clients</span>
           <span className="text-sm text-muted-foreground">
-            {totalGroups} {plural(totalGroups, 'client')} · {formatNumber(totalCalls)} calls
+            {plural(totalGroups, 'client')} · {formatNumber(totalCalls)} calls
           </span>
         </button>
         {selectedClient && (

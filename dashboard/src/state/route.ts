@@ -7,6 +7,7 @@ export const PAGES = [
   'evolution',
   'routing',
   'pool',
+  'matrix',
   'worker',
   'integrations',
   'access',

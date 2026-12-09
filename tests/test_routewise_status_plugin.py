@@ -96,3 +96,13 @@ def test_limits_show_reset_and_observation_age():
     text = report.build("limits", opener=Opener({"/api/limits": limits}))
     assert "Codex weekly %100 (sıfırlanma" in text
     assert "Claude 5h %21" in text and "son ölçüm 10dk önce" in text
+
+
+def test_openrouter_credit_lines():
+    limits = {"openrouter": [{"label": "Credits", "used_percent": 77.9, "balance_usd": 7.06, "total_usd": 31.98},
+                             {"label": "Free models (daily)", "used_percent": 25.9, "detail": "259/1000"},
+                             {"label": "Key spend", "spend_usd": {"day": 0.33, "week": 0.58, "month": 6.13}}]}
+    text = report.build("limits", opener=Opener({"/api/limits": limits}))
+    assert "Credits %78 — $7.06 kaldı / $31.98" in text
+    assert "Free models (daily) %26 (259/1000)" in text
+    assert "harcama bugün $0.33, hafta $0.58, ay $6.13" in text

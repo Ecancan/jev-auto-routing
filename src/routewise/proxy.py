@@ -645,7 +645,11 @@ class Handler(BaseHTTPRequestHandler):
             providers = tuple((cfg.get("pool") or {}).get("target_share", {}).keys() or ("openai-codex",))
             if claude_worker.enabled(cfg) and "claude-code" not in providers:
                 providers += ("claude-code",)
-            return self.send_json(200, real_limits(providers=providers))
+            data = dict(real_limits(providers=providers))
+            credits = catalog.openrouter_limits(self.key)
+            if credits:
+                data["openrouter"] = credits
+            return self.send_json(200, data)
         if self.path == "/api/integrations/status":
             return self.send_json(200, self.integrations_status())
         if self.path in ("/health", "/v1/models"):

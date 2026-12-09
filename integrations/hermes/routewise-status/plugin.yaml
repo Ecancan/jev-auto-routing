@@ -1,0 +1,4 @@
+name: routewise-status
+version: 1.0.0
+description: "/routewise — Routewise call counts per provider/model and quota windows from the Routewise server (read-only, no model call)."
+author: local

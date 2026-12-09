@@ -54,8 +54,12 @@ class ManagementHTTPTests(unittest.TestCase):
         return status, data, response_headers
 
     def test_all_management_reads_require_auth_and_html_has_no_token(self):
-        for path in ['/api/config', '/api/integrations/status']:
+        for path in ['/api/config', '/api/integrations/status', '/api/usage', '/api/usage?hours=168&by=model']:
             self.assertEqual(self.request(path, auth=False)[0], 401)
+        status, data, _ = self.request('/api/usage?hours=48&by=model')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)['by'], 'model')
+        self.assertEqual(self.request('/api/usage?hours=abc')[0], 400)
         # Read-only usage stats are public on loopback, but never cross-host.
         self.assertEqual(self.request('/api/stats', auth=False)[0], 200)
         self.assertEqual(self.request('/api/stats', auth=False, headers={'Host': 'evil.example'})[0], 403)

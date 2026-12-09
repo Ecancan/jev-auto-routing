@@ -377,6 +377,12 @@ model:
 
 Restart the gateway (`hermes gateway restart`) and select `/model routewise`.
 
+**Usage command (optional):** copy `integrations/hermes/routewise-status/` to
+`~/.hermes/plugins/routewise-status/`, set `ROUTEWISE_STATUS_URL=https://<router-host>.<tailnet>.ts.net` in
+`~/.hermes/.env`, run `hermes plugins enable routewise-status`, and use `/routewise` (last 24 h per
+provider + quota windows), `/routewise 7d`, `/routewise modeller` or `/routewise limitler`. It reads the
+token-protected `/api/usage` and `/api/limits` endpoints and never calls a model.
+
 ### OpenCode
 
 Add a provider to `~/.config/opencode/opencode.json` (OpenCode 2.4+):

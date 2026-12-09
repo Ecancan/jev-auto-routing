@@ -608,6 +608,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.serve_dashboard_index()
         if self.path.startswith("/dashboard/"):
             return self.serve_dashboard_asset(self.path[len("/dashboard/"):])
+        if urllib.parse.urlsplit(self.path).path == "/api/usage":
+            # Bearer/session-authenticated (management.get) windowed summary for /routewise.
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                hours = int((query.get("hours") or ["24"])[0])
+            except ValueError:
+                return self.send_json(400, {"error": {"message": "hours must be an integer"}})
+            by = (query.get("by") or ["provider"])[0]
+            return self.send_json(200, ledger.usage_report(hours, "model" if by == "model" else "provider"))
         if self.path == "/api/stats":
             import socket
             stats = ledger.snapshot()

@@ -108,3 +108,32 @@ def snapshot():
         row['access_mode'] = 'subscription' if row['provider'] in ('openai-codex', 'anthropic', 'opencode-console', 'opencode-go', 'claude-code') else 'api' if row['provider'] == 'openrouter' else 'unknown'
     return {"latest_success": dict(success) if success else None, "totals": dict(rows), "models": [dict(row) for row in models],
             "daily": [dict(row) for row in daily], "recent": recent}
+
+
+def usage_report(hours=24, by="provider", limit=8):
+    """Windowed, read-only usage summary for status commands (no prompt data).
+
+    ``by`` is ``provider`` or ``model``. Counts cover only ledger events; a
+    missing ledger yields ``available: False`` rather than fabricated zeros."""
+    hours = max(1, min(int(hours), 24 * 90))
+    by_model = by == "model"
+    path = paths.ledger_file()
+    if not path.exists():
+        return {"available": False, "hours": hours, "by": "model" if by_model else "provider"}
+    since = int(time.time()) - hours * 3600
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)) as db:
+        last = db.execute("SELECT ts, provider, model FROM events WHERE kind='inference' "
+                          "AND status='complete' ORDER BY id DESC LIMIT 1").fetchone()
+        decisions = db.execute("SELECT COUNT(*) FROM events WHERE kind='decision' AND ts>=?", (since,)).fetchone()[0]
+        group = "provider, model" if by_model else "provider, ''"
+        rows = db.execute(f"""SELECT {group}, COUNT(*), SUM(status='complete'), SUM(status!='complete'),
+                              COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                              COALESCE(SUM(cost_usd),0)
+                              FROM events WHERE kind='inference' AND ts>=?
+                              GROUP BY 1, 2 ORDER BY 3 DESC LIMIT ?""",
+                           (since, int(limit) if by_model else 100)).fetchall()
+    return {"available": True, "hours": hours, "by": "model" if by_model else "provider",
+            "decisions": decisions,
+            "last_success": {"ts": last[0], "provider": last[1], "model": last[2]} if last else None,
+            "rows": [{"provider": r[0], "model": r[1] or None, "calls": r[2], "ok": r[3] or 0, "errors": r[4] or 0,
+                      "input_tokens": r[5], "output_tokens": r[6], "cost_usd": round(r[7], 6)} for r in rows]}

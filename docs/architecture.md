@@ -75,7 +75,7 @@ flowchart TD
     Legacy --> Guard
     Guard --> Resp["200 response, or 404<br/>(never 403 — a prober learns nothing)"]
 
-    UI["Dashboard UI"] -->|"bearer token once"| Sess["POST /api/session -> HttpOnly cookie"]
+    UI["Dashboard UI"] -->|"e-mail + password"| Sess["POST /api/session -> HttpOnly cookie"]
     Sess --> API["/api/config · /api/stats · /api/integrations/*"]
     API --> Mgmt["management.py<br/>authenticated route/ledger/integration reads+writes"]
 ```

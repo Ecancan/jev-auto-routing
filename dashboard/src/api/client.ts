@@ -1,15 +1,21 @@
 import type {
   ConfigPatch,
   ConfigUpdateResponse,
+  DashboardUser,
+  DeviceLogin,
   EvolutionResponse,
+  IntegrationId,
   IntegrationsStatus,
+  LimitsResponse,
+  MatrixStatus,
   RouterConfig,
   StatsResponse,
+  SystemInfo,
 } from './types'
 import { ApiError } from './types'
 
-// Thin fetch wrapper matching the server's actual contract: JSON body,
-// cookie session, no-store, 401 means "sign in again". Never caches.
+// Thin fetch wrapper matching the server's contract: JSON body, cookie
+// session, no-store, 401 means "sign in again". Never caches.
 async function call<T>(path: string, body?: unknown): Promise<T> {
   const init: RequestInit = {
     method: body === undefined ? 'GET' : 'POST',
@@ -24,13 +30,13 @@ async function call<T>(path: string, body?: unknown): Promise<T> {
   try {
     response = await fetch(path, init)
   } catch {
-    throw new ApiError(0, 'Could not reach the local router. Is it running?')
+    throw new ApiError(0, 'Could not reach the router')
   }
   let data: unknown = null
   try {
     data = await response.json()
   } catch {
-    // Non-JSON body; fall through with status-derived message.
+    // Non-JSON body; fall through with a status-derived message.
   }
   if (!response.ok) {
     const message =
@@ -43,14 +49,35 @@ async function call<T>(path: string, body?: unknown): Promise<T> {
 }
 
 export const api = {
-  session(token: string): Promise<Record<string, never>> {
-    return call('/api/session', { token })
+  signIn(email: string, password: string): Promise<DashboardUser> {
+    return call('/api/session', { email, password })
   },
-  logout(): Promise<{ status: string }> {
+  signOut(): Promise<{ status: string }> {
     return call('/api/logout', {})
+  },
+  me(): Promise<DashboardUser> {
+    return call('/api/me')
+  },
+  changePassword(currentPassword: string, newPassword: string): Promise<{ status: string; user: DashboardUser }> {
+    return call('/api/account/password', { current_password: currentPassword, new_password: newPassword })
+  },
+  users(): Promise<{ users: DashboardUser[] }> {
+    return call('/api/users')
+  },
+  addUser(email: string, password: string): Promise<{ users: DashboardUser[] }> {
+    return call('/api/users', { action: 'add', email, password })
+  },
+  resetUserPassword(email: string, password: string): Promise<{ users: DashboardUser[] }> {
+    return call('/api/users', { action: 'reset_password', email, password })
+  },
+  removeUser(email: string): Promise<{ users: DashboardUser[] }> {
+    return call('/api/users', { action: 'remove', email })
   },
   stats(): Promise<StatsResponse> {
     return call('/api/stats')
+  },
+  limits(): Promise<LimitsResponse> {
+    return call('/api/limits')
   },
   config(): Promise<RouterConfig> {
     return call('/api/config')
@@ -58,8 +85,26 @@ export const api = {
   updateConfig(patch: ConfigPatch): Promise<ConfigUpdateResponse> {
     return call('/api/config', patch)
   },
+  system(): Promise<SystemInfo> {
+    return call('/api/system')
+  },
+  setMachineLabel(machine: string): Promise<SystemInfo> {
+    return call('/api/system', { machine })
+  },
+  refreshMatrix(): Promise<MatrixStatus & { started: boolean }> {
+    return call('/api/matrix/refresh', {})
+  },
   integrationsStatus(): Promise<IntegrationsStatus> {
     return call('/api/integrations/status')
+  },
+  deviceLogin(provider: IntegrationId): Promise<DeviceLogin> {
+    return call(`/api/integrations/${provider}/device-login`)
+  },
+  startDeviceLogin(provider: IntegrationId): Promise<DeviceLogin> {
+    return call(`/api/integrations/${provider}/device-login`, {})
+  },
+  cancelDeviceLogin(provider: IntegrationId): Promise<DeviceLogin> {
+    return call(`/api/integrations/${provider}/device-login`, { cancel: true })
   },
   evolution(): Promise<EvolutionResponse> {
     return call('/api/evolution')
@@ -72,12 +117,6 @@ export const api = {
   },
   verifyOpenRouterKey(): Promise<{ verified: boolean }> {
     return call('/api/integrations/openrouter/verify', {})
-  },
-  connectOpenAiCodex(): Promise<{ status: string; note: string }> {
-    return call('/api/integrations/openai-codex/connect', {})
-  },
-  connectClaudeSubscription(): Promise<{ status: string; note: string }> {
-    return call('/api/integrations/claude-subscription/connect', {})
   },
 }
 

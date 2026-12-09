@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 from routewise import management, ledger, proxy, router
 
+LOGIN = {'email': 'admin@routewise.local', 'password': 'routewise'}
+
 
 class ManagementHTTPTests(unittest.TestCase):
     def setUp(self):
@@ -23,6 +25,8 @@ class ManagementHTTPTests(unittest.TestCase):
         self.env.start(); self.addCleanup(self.env.stop)
         self.store = patch.object(management, 'STORE', self.home / 'credentials.json')
         self.store.start(); self.addCleanup(self.store.stop)
+        management.SESSIONS.clear()
+        management.THROTTLE = management.dashboard_users.LoginThrottle()
         class Handler(proxy.Handler):
             cfg = copy.deepcopy(router.read_config())
             key = ''
@@ -105,14 +109,14 @@ class ManagementHTTPTests(unittest.TestCase):
     def test_session_cookie_is_secure_only_on_allowed_host(self):
         name = 'rw-mac.tail1234.ts.net'
         self._set_hosts([name])
-        _, _, local = self.request('/api/session', {'token': self.handler.local_token}, auth=False)
+        _, _, local = self.request('/api/session', LOGIN, auth=False)
         self.assertNotIn('Secure', local['Set-Cookie'])
-        code, _, remote = self.request('/api/session', {'token': self.handler.local_token}, auth=False, headers={'Host': name})
+        code, _, remote = self.request('/api/session', LOGIN, auth=False, headers={'Host': name})
         self.assertEqual(code, 200); self.assertIn('; Secure', remote['Set-Cookie'])
 
     def test_session_cookie_and_cross_origin_and_host_denied(self):
-        self.assertEqual(self.request('/api/session', {'token': 'bad'}, auth=False)[0], 401)
-        code, _, headers = self.request('/api/session', {'token': self.handler.local_token}, auth=False)
+        self.assertEqual(self.request('/api/session', {'email': 'admin@routewise.local', 'password': 'wrong-password'}, auth=False)[0], 401)
+        code, _, headers = self.request('/api/session', LOGIN, auth=False)
         self.assertEqual(code, 200)
         cookie = headers['Set-Cookie']
         self.assertIn('HttpOnly', cookie); self.assertIn('SameSite=Strict', cookie)
@@ -194,12 +198,12 @@ class ManagementHTTPTests(unittest.TestCase):
         from types import SimpleNamespace as N
         with patch.object(management, 'run', return_value=N(returncode=0,stdout='Not Connected token-secret')):
             status = json.loads(self.request('/api/integrations/status')[1])
-        self.assertFalse(status['openai-codex']['verified'])
+        self.assertFalse(status['openai-codex']['signed_in'])
         self.assertNotIn('token-secret', json.dumps(status))
         with patch.object(management, 'run', side_effect=lambda args: N(returncode=0,stdout='openai-codex logged in\n') if args[0]=='hermes' else None):
             status = json.loads(self.request('/api/integrations/status')[1])
-        self.assertTrue(status['openai-codex']['verified'])
-        self.assertFalse(status['claude-subscription']['routed'])
+        self.assertTrue(status['openai-codex']['signed_in'])
+        self.assertFalse(status['claude-code']['signed_in'])
 
     def test_openrouter_transport_usage_auto_identity_and_errors(self):
         decision = {'route':'subscription','provider':'openrouter','model':'test/model','reason':'test'}
@@ -236,7 +240,7 @@ class ManagementHTTPTests(unittest.TestCase):
         self.assertEqual(ledger.snapshot()['recent'][0]['output_tokens'],3)
 
     def test_cookie_logout_and_disconnect_survive_reload(self):
-        code, _, headers = self.request('/api/session', {'token':self.handler.local_token}, auth=False)
+        code, _, headers = self.request('/api/session', LOGIN, auth=False)
         cookie = {'Cookie':headers['Set-Cookie'].split(';')[0]}
         self.assertEqual(self.request('/api/logout',{},auth=False,headers=cookie)[0],200)
         self.assertEqual(self.request('/api/config',auth=False,headers=cookie)[0],401)
@@ -253,7 +257,7 @@ class ManagementHTTPTests(unittest.TestCase):
         with patch.object(management,'run',side_effect=run):
             status = json.loads(self.request('/api/integrations/status')[1])
         self.assertNotIn(['claude','auth','status'],calls)
-        self.assertFalse(status['claude-subscription']['routed'])
+        self.assertFalse(status['claude-code']['signed_in'])
         with patch.object(management,'run',side_effect=run), patch.object(management.shutil,'which',return_value='/bin/claude'), patch.object(management.subprocess,'run') as native:
             code, _, _ = self.request('/api/integrations/claude-subscription/connect',{})
         self.assertEqual(code,400)

@@ -1,240 +1,260 @@
 import { useCallback, useState } from 'react'
-import './App.css'
-import { ActivityLogTable } from './components/ActivityLogTable'
-import { EvolutionPanel } from './components/EvolutionPanel'
-import { IdentityBar } from './components/IdentityBar'
-import { IntegrationsPanel } from './components/IntegrationsPanel'
-import { LoginForm } from './components/LoginForm'
-import { MetricCard } from './components/MetricCard'
-import { ModelBreakdownTable } from './components/ModelBreakdownTable'
-import { RoutesSettingsForm } from './components/RoutesSettingsForm'
-import { AllowedHostsPanel } from './components/AllowedHostsPanel'
-import { SpendChart } from './components/SpendChart'
-import { StatusDot } from './components/StatusDot'
-import { Tabs } from './components/Tabs'
-import type { TabDef } from './components/Tabs'
-import { api } from './api/client'
-import type { EvolutionResponse, IntegrationsStatus, RouterConfig, StatsResponse } from './api/types'
-import { usePolling } from './state/usePolling'
-import { useSession } from './state/useSession'
-import { formatClock, formatNumber, formatUsd } from './lib/format'
+import {
+  Activity,
+  ChevronsUpDown,
+  Gauge,
+  KeyRound,
+  LayoutDashboard,
+  Lock,
+  LogIn,
+  LogOut,
+  Network,
+  PlugZap,
+  Server,
+  ShieldCheck,
+  TrendingUp,
+  UserRound,
+  Workflow,
+} from 'lucide-react'
+import type { LucideIcon } from 'lucide-react'
+import { api } from '@/api/client'
+import type { StatsResponse } from '@/api/types'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarTrigger,
+} from '@/components/ui/sidebar'
+import { Mark } from '@/components/app/Mark'
+import { StatusDot } from '@/components/app/StatusDot'
+import { formatClock } from '@/lib/format'
+import { useSession } from '@/state/session-context'
+import { PUBLIC_PAGES, useRoute } from '@/state/route'
+import type { PageId } from '@/state/route'
+import { usePolling } from '@/state/usePolling'
+import { LoginPage } from '@/pages/LoginPage'
+import { OverviewPage } from '@/pages/OverviewPage'
+import { ActivityPage } from '@/pages/ActivityPage'
+import { LimitsPage } from '@/pages/LimitsPage'
+import { EvolutionPage } from '@/pages/EvolutionPage'
+import { RoutingPage } from '@/pages/RoutingPage'
+import { PoolPage } from '@/pages/PoolPage'
+import { WorkerPage } from '@/pages/WorkerPage'
+import { IntegrationsPage } from '@/pages/IntegrationsPage'
+import { AccessPage } from '@/pages/AccessPage'
+import { SystemPage } from '@/pages/SystemPage'
+import { AccountPage } from '@/pages/AccountPage'
+
+interface NavItem {
+  id: PageId
+  label: string
+  icon: LucideIcon
+}
+
+const NAV: { label: string; items: NavItem[] }[] = [
+  {
+    label: 'Monitor',
+    items: [
+      { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+      { id: 'activity', label: 'Activity', icon: Activity },
+      { id: 'limits', label: 'Limits', icon: Gauge },
+      { id: 'evolution', label: 'Model evolution', icon: TrendingUp },
+    ],
+  },
+  {
+    label: 'Routing',
+    items: [
+      { id: 'routing', label: 'Routes and decisions', icon: Workflow },
+      { id: 'pool', label: 'Subscription pool', icon: Network },
+      { id: 'worker', label: 'Claude Code worker', icon: Server },
+      { id: 'integrations', label: 'Integrations', icon: PlugZap },
+    ],
+  },
+  {
+    label: 'Admin',
+    items: [
+      { id: 'access', label: 'Access', icon: ShieldCheck },
+      { id: 'system', label: 'System', icon: KeyRound },
+    ],
+  },
+]
 
 const STATS_INTERVAL_MS = 30_000
-const TAB_IDS = ['overview', 'activity', 'evolution', 'integrations', 'settings'] as const
-type TabId = (typeof TAB_IDS)[number]
 
 export default function App() {
   const session = useSession()
-  const [settingsDirty, setSettingsDirty] = useState(false)
-  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null)
-  const [activeTab, setActiveTab] = useState<TabId>('overview')
-
+  const [page, go] = useRoute()
+  const [refreshedAt, setRefreshedAt] = useState<Date | null>(null)
   const fetchStats = useCallback(async () => {
     const data = await api.stats()
-    setLastRefreshed(new Date())
+    setRefreshedAt(new Date())
     return data
   }, [])
   const stats = usePolling<StatsResponse>(fetchStats, STATS_INTERVAL_MS, false)
-
-  const authenticated = session.status === 'signed_in'
-
-  // No `authenticated` gate here: that created a stale-closure race where a
-  // refresh forced immediately after sign-in could still read the
-  // pre-sign-in closure and skip the request. The server already gates
-  // these endpoints (401 -> onUnauthorized below), so this hook only needs
-  // to ask and let that handle the unauthenticated case.
-  const fetchConfig = useCallback(async () => api.config(), [])
-  const config = usePolling<RouterConfig | null>(fetchConfig, STATS_INTERVAL_MS, settingsDirty, session.markSignedOut)
-
-  const fetchIntegrations = useCallback(async () => api.integrationsStatus(), [])
-  const integrations = usePolling<IntegrationsStatus | null>(
-    fetchIntegrations,
-    STATS_INTERVAL_MS,
-    false,
-    session.markSignedOut,
-  )
-
-  const fetchEvolution = useCallback(async () => api.evolution(), [])
-  const evolution = usePolling<EvolutionResponse | null>(
-    fetchEvolution,
-    STATS_INTERVAL_MS,
-    false,
-    session.markSignedOut,
-  )
-
-  const handleSignIn = async (token: string) => {
-    await session.signIn(token)
-    await Promise.all([config.refresh(), integrations.refresh(), evolution.refresh()])
-  }
-
-  const handleSignOut = async () => {
-    await session.signOut()
-  }
-
-  const totals = stats.data?.totals
   const live = !stats.error && stats.data !== null
+  const signedIn = session.status === 'signed_in'
 
-  const overviewTab = (
-    <>
-      {stats.loading ? (
-        <p className="empty-state" role="status">
-          Loading statistics…
-        </p>
-      ) : stats.error ? (
-        <p role="alert" className="form-error">
-          {stats.error}
-        </p>
-      ) : (
-        <>
-          <section className="metrics-grid" aria-label="Totals">
-            <MetricCard label="Model calls" value={formatNumber(totals?.calls)} sub="All time" />
-            <MetricCard
-              label="Reported spend"
-              value={formatUsd(totals?.known_cost)}
-              sub="USD · sum of known costs, a lower bound"
-              accent
-            />
-            <MetricCard label="Jev decisions" value={formatNumber(totals?.decisions)} sub="Routing + model selection" />
-            <MetricCard
-              label="Tokens processed"
-              value={formatNumber((totals?.input_tokens ?? 0) + (totals?.output_tokens ?? 0))}
-              sub={`${formatNumber(totals?.input_tokens)} in / ${formatNumber(totals?.output_tokens)} out`}
-            />
-          </section>
+  if (session.status === 'checking') {
+    return <div className="min-h-svh" aria-busy="true" />
+  }
 
-          <section className="section-split">
-            <div className="panel">
-              <div className="section-head">
-                <h2>Spend over time</h2>
-                <span className="text-muted">Last 30 days · reported USD</span>
-              </div>
-              <SpendChart daily={stats.data?.daily ?? []} />
-            </div>
-            <div className="panel">
-              <div className="section-head">
-                <h2>Routed models</h2>
-                <span className="text-muted">By call count</span>
-              </div>
-              <ModelBreakdownTable models={stats.data?.models ?? []} />
-            </div>
-          </section>
-        </>
-      )}
-    </>
-  )
-
-  const activityTab = stats.loading ? (
-    <p className="empty-state" role="status">
-      Loading statistics…
-    </p>
-  ) : stats.error ? (
-    <p role="alert" className="form-error">
-      {stats.error}
-    </p>
-  ) : (
-    <section className="panel">
-      <div className="section-head">
-        <h2>Activity log</h2>
-        <span className="text-muted">Last 100 events · content is never stored</span>
-      </div>
-      <ActivityLogTable events={stats.data?.recent ?? []} />
-    </section>
-  )
-
-  const integrationsTab = authenticated ? (
-    <IntegrationsPanel integrations={integrations.data} onChanged={async () => { await integrations.refresh() }} />
-  ) : (
-    <p className="empty-state">Sign in to see integration status.</p>
-  )
-
-  const evolutionTab = !authenticated ? (
-    <p className="empty-state">Sign in to see the model evolution report.</p>
-  ) : evolution.loading ? (
-    <p className="empty-state" role="status">
-      Loading evolution metrics…
-    </p>
-  ) : evolution.error ? (
-    <p role="alert" className="form-error">
-      {evolution.error}
-    </p>
-  ) : (
-    <EvolutionPanel rows={evolution.data?.rows ?? []} />
-  )
-
-  const settingsTab = authenticated ? (
-    <>
-      <RoutesSettingsForm
-        config={config.data}
-        onSaved={() => {
-          void config.refresh()
-        }}
-        onDirtyChange={setSettingsDirty}
-      />
-      <AllowedHostsPanel
-        config={config.data}
-        onSaved={() => {
-          void config.refresh()
-        }}
-      />
-    </>
-  ) : (
-    <p className="empty-state">Sign in to edit routes and policy.</p>
-  )
-
-  const tabs: TabDef[] = [
-    { id: 'overview', label: 'Overview', content: overviewTab },
-    { id: 'activity', label: 'Activity', content: activityTab },
-    { id: 'evolution', label: 'Model Evolution', content: evolutionTab },
-    { id: 'integrations', label: 'Integrations', content: integrationsTab },
-    { id: 'settings', label: 'Settings', content: settingsTab },
-  ]
+  const wantsLogin = page === 'login' || (!signedIn && !PUBLIC_PAGES.has(page))
+  if (wantsLogin && !signedIn) {
+    return <LoginPage stats={stats.data} next={page === 'login' ? 'overview' : page} onSignedIn={(next) => go(next)} />
+  }
+  const current: PageId = page === 'login' ? 'overview' : page
 
   return (
-    <div className="app-shell">
-      <a className="skip-link" href="#main-content">
-        Skip to content
-      </a>
-      <header className="app-header">
-        <div>
-          <div className="eyebrow">Local provider / telemetry</div>
-          <h1>
-            Routewise<span className="accent-dot">.</span> Routing ledger
-          </h1>
-          <p className="text-secondary">
-            The model <code>auto</code> stays visible in Hermes and OpenCode. This page shows what was actually
-            routed underneath it, and what it reportedly cost.
-          </p>
-        </div>
-        <div className="app-header__actions">
-          <StatusDot live={live} label={live ? `Live · ${lastRefreshed ? formatClock(lastRefreshed) : ''}` : 'Disconnected'} />
-          <button type="button" onClick={() => void stats.refresh()}>
-            Refresh
-          </button>
-          {authenticated ? (
-            <button type="button" onClick={() => void handleSignOut()}>
-              Sign out
-            </button>
+    <SidebarProvider>
+      <Sidebar collapsible="offcanvas">
+        <SidebarHeader className="px-3 pt-4 pb-2">
+          <a href="#/overview" className="flex items-center gap-2 rounded-md px-2 py-1">
+            <Mark />
+            <span className="text-[16px] leading-none font-medium tracking-[-0.01em]">Routewise</span>
+          </a>
+        </SidebarHeader>
+        <SidebarContent className="px-1">
+          {NAV.map((group) => (
+            <SidebarGroup key={group.label} className="pt-4 pb-0">
+              <SidebarGroupLabel className="h-6 px-2 text-[12px] font-normal text-muted-foreground">{group.label}</SidebarGroupLabel>
+              <SidebarGroupContent>
+                <SidebarMenu className="gap-0.5">
+                  {group.items.map((item) => {
+                    const locked = !signedIn && !PUBLIC_PAGES.has(item.id)
+                    const Icon = item.icon
+                    return (
+                      <SidebarMenuItem key={item.id}>
+                        <SidebarMenuButton
+                          asChild
+                          isActive={current === item.id}
+                          className="h-8 gap-2.5 text-[14px] data-[active=true]:font-normal data-[active=true]:shadow-[inset_0_1px_0_rgb(255_255_255/0.06)]"
+                        >
+                          <a href={`#/${item.id}`} aria-current={current === item.id ? 'page' : undefined}>
+                            <Icon className="size-4 text-muted-foreground" strokeWidth={1.5} />
+                            <span className="flex-1">{item.label}</span>
+                            {locked ? <Lock className="size-3.5 text-muted-foreground/70" strokeWidth={1.5} aria-label="Sign in required" /> : null}
+                          </a>
+                        </SidebarMenuButton>
+                      </SidebarMenuItem>
+                    )
+                  })}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          ))}
+        </SidebarContent>
+        <SidebarFooter className="p-3">
+          {signedIn && session.user ? (
+            <UserMenu email={session.user.email} onAccount={() => go('account')} onSignOut={() => void session.signOut()} />
+          ) : (
+            <Button variant="secondary" className="w-full justify-start" onClick={() => go('login')}>
+              <LogIn /> Sign in
+            </Button>
+          )}
+        </SidebarFooter>
+      </Sidebar>
+      <SidebarInset>
+        <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b bg-background/90 px-6 backdrop-blur">
+          <SidebarTrigger className="-ml-2 md:hidden" />
+          <span className="font-mono text-[12px] text-muted-foreground">{stats.data?.identity?.hostname ?? ''}</span>
+          <div className="ml-auto flex items-center gap-4">
+            <StatusDot
+              tone={live ? 'live' : 'off'}
+              label={live ? `Live · ${refreshedAt ? formatClock(refreshedAt) : ''}` : 'Disconnected'}
+            />
+          </div>
+        </header>
+        <main className="mx-auto w-full max-w-[1440px] px-6 pt-8 pb-16 lg:px-8">
+          {signedIn && session.user?.must_change_password && current !== 'account' ? (
+            <Alert className="mb-6 border-warn/30 bg-warn/5">
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-3 text-subtle">
+                This account still uses its initial password. Set a new one before relying on the panel
+                <Button size="sm" variant="secondary" onClick={() => go('account')}>
+                  Change password
+                </Button>
+              </AlertDescription>
+            </Alert>
           ) : null}
-        </div>
-      </header>
+          <div key={current} className="enter">
+            <Page id={current} stats={stats} />
+          </div>
+        </main>
+      </SidebarInset>
+    </SidebarProvider>
+  )
+}
 
-      <main id="main-content">
-        <IdentityBar identity={stats.data?.identity ?? null} latestSuccess={stats.data?.latest_success ?? null} live={live} />
+function Page({ id, stats }: { id: PageId; stats: ReturnType<typeof usePolling<StatsResponse>> }) {
+  switch (id) {
+    case 'activity':
+      return <ActivityPage stats={stats} />
+    case 'limits':
+      return <LimitsPage />
+    case 'evolution':
+      return <EvolutionPage />
+    case 'routing':
+      return <RoutingPage />
+    case 'pool':
+      return <PoolPage />
+    case 'worker':
+      return <WorkerPage />
+    case 'integrations':
+      return <IntegrationsPage />
+    case 'access':
+      return <AccessPage />
+    case 'system':
+      return <SystemPage />
+    case 'account':
+      return <AccountPage />
+    default:
+      return <OverviewPage stats={stats} />
+  }
+}
 
-        {!authenticated ? <LoginForm pending={session.pending} error={session.error} onSubmit={handleSignIn} /> : null}
-
-        <p className="privacy-note">
-          Auto sends up to the first 4,000 characters of a new user message to Jev/OpenRouter for routing decisions.
-          Do not use Auto for confidential prompts.
-        </p>
-
-        <Tabs tabs={tabs} active={activeTab} onChange={(id) => setActiveTab(id as TabId)} />
-      </main>
-
-      <footer className="app-footer">
-        Local service on 127.0.0.1 · only session, model, token and cost metadata is stored · refreshes every 30
-        seconds
-      </footer>
-    </div>
+function UserMenu({ email, onAccount, onSignOut }: { email: string; onAccount: () => void; onSignOut: () => void }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-secondary text-[12px] font-medium uppercase">
+            {email.slice(0, 1)}
+          </span>
+          <span className="min-w-0 flex-1 truncate text-[13px]">{email}</span>
+          <ChevronsUpDown className="size-4 text-muted-foreground" strokeWidth={1.5} />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent side="top" align="start" className="w-60">
+        <DropdownMenuLabel className="truncate font-normal text-muted-foreground">{email}</DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={onAccount}>
+          <UserRound strokeWidth={1.5} /> Change password
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={onSignOut}>
+          <LogOut strokeWidth={1.5} /> Sign out
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }

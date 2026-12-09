@@ -122,6 +122,19 @@ def _default_build() -> None:
     module.build(probe_live=False)
 
 
+def force_refresh(build_fn=None) -> bool:
+    """Operator-requested rebuild from the dashboard: ignores age and cooldown,
+    still single-flight. Returns False when a build is already running."""
+    global _last_attempt, _thread
+    with _lock:
+        if _thread is not None and _thread.is_alive():
+            return False
+        _last_attempt = time.time()
+        _thread = threading.Thread(target=_run_build, args=(build_fn or _default_build,), daemon=True)
+        _thread.start()
+    return True
+
+
 def matrix_status(cfg: dict | None = None, now: float | None = None) -> dict:
     """Diagnostics for /health: last build time and staleness."""
     last = last_build_at()

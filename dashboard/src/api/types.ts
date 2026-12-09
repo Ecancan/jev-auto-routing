@@ -100,6 +100,45 @@ export interface DecisionBackend {
   model: string
 }
 
+export interface PoolSubscription {
+  provider: RoutedProvider
+  credential?: string
+}
+
+export interface PoolSettings {
+  matrix?: string
+  subscriptions?: PoolSubscription[]
+  target_share?: Record<string, number>
+  cost_weight?: Partial<Record<'simple' | 'moderate' | 'hard', number>>
+  share_alpha?: number
+  share_prior_tokens?: number
+  limit_used_soft?: number
+  limit_used_hard?: number
+  limit_alpha?: number
+  pace_alpha?: number
+  recency_window?: number
+  recency_penalty?: number
+  imputed_penalty?: number
+  shortlist_size?: number
+  per_subscription?: number
+}
+
+export interface ClaudeWorkerSettings {
+  enabled?: boolean
+  binary?: string
+  workdir?: string
+  model?: string
+  permission_mode?: 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions'
+  allowed_tools?: string[]
+  disallowed_tools?: string[]
+  max_turns?: number
+  timeout_seconds?: number
+  workloads?: string[]
+  min_difficulty?: 'simple' | 'medium' | 'hard'
+  max_transcript_chars?: number
+  max_result_chars?: number
+}
+
 export interface RouterConfig {
   decision_model: string
   decision_backends?: DecisionBackend[]
@@ -112,27 +151,12 @@ export interface RouterConfig {
   routes: Record<string, RouteValue>
   routing_mode?: string
   allowed_hosts?: string[]
-  // The pool policy block is machine-generated and read back verbatim; the
-  // editor never writes to it, so its shape is left open here.
-  pool?: Record<string, unknown>
+  pool?: PoolSettings
+  claude_worker?: ClaudeWorkerSettings
+  matrix_refresh?: { max_age_seconds?: number }
 }
 
-export type ConfigPatch = Partial<
-  Pick<
-    RouterConfig,
-    | 'routes'
-    | 'model_selection'
-    | 'decision_model'
-    | 'premium_enabled'
-    | 'fallback_free_only'
-    | 'minimum_openrouter_balance_usd'
-    | 'min_confidence'
-    | 'allow_delegation'
-    | 'decision_backends'
-    | 'allowed_hosts'
-    | 'routing_mode'
-  >
->
+export type ConfigPatch = Partial<Omit<RouterConfig, never>>
 
 export interface ConfigUpdateResponse {
   status: 'updated'
@@ -140,22 +164,62 @@ export interface ConfigUpdateResponse {
 }
 
 export interface IntegrationState {
-  configured?: boolean
-  verified: boolean
-  verified_at?: number | null
+  label: string
+  access_mode: 'api' | 'subscription'
   state: string
-  access_mode?: 'api' | 'subscription' | 'system'
-  routed?: boolean
+  signed_in: boolean
+  verified?: boolean
+  verified_at?: number | null
+  device_login?: boolean
+  credentials?: string[]
   note: string
 }
 
-export interface IntegrationsStatus {
-  openrouter: IntegrationState
-  'openai-codex': IntegrationState
-  'claude-subscription': IntegrationState
-  'hermes-gateway': IntegrationState
-  opencode: IntegrationState
+export type IntegrationId = 'openrouter' | 'openai-codex' | 'opencode-go' | 'claude-code'
+export type IntegrationsStatus = Record<IntegrationId, IntegrationState>
+
+export interface DeviceLogin {
+  state: 'idle' | 'starting' | 'waiting' | 'complete' | 'failed' | 'cancelled'
+  url?: string | null
+  code?: string | null
+  started_at?: number | null
+  finished_at?: number | null
+  message?: string | null
 }
+
+export interface DashboardUser {
+  email: string
+  must_change_password: boolean
+  created_at: number | null
+  password_changed_at: number | null
+}
+
+export interface MatrixStatus {
+  matrix_last_build_at: number | null
+  matrix_age_seconds: number | null
+  matrix_refresh_running: boolean
+  matrix_stale: boolean
+}
+
+export interface SystemInfo {
+  machine: string
+  hostname: string
+  revision: string | null
+  config_path: string
+  token_fingerprint: string | null
+  matrix: MatrixStatus
+  session_hours: number
+}
+
+export interface LimitWindow {
+  label: string
+  used_percent: number | null
+  reset_at?: number | null
+  status?: string
+  observed_at?: number
+}
+
+export type LimitsResponse = Record<string, LimitWindow[]>
 
 // Mirrors management.evolution_report() / evolution/metrics.py exactly. A
 // window's own stats (accepted/rejected/etc.) share this shape whether they

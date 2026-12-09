@@ -24,12 +24,18 @@ def _install(argv):
     return install.main(argv)
 
 
+def _dashboard_user(argv):
+    from . import dashboard_users
+    return dashboard_users.cli(argv)
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     commands = {
         "serve": ("Run the loopback provider (default)", _serve),
         "route": ("Route one turn via Jev", _route),
         "install": ("Register the provider with Hermes and/or OpenCode", _install),
+        "dashboard-user": ("List dashboard accounts or set a password", _dashboard_user),
     }
     # Backwards compatibility: bare arguments belong to ``serve`` unless a
     # known subcommand or one of route's required flags is present.
@@ -46,7 +52,7 @@ def main(argv=None):
             prog="routewise",
             description="Routewise — loopback OpenAI-compatible router",
         )
-        sub = parser.add_subparsers(dest="command", metavar="{serve,route,install}")
+        sub = parser.add_subparsers(dest="command", metavar="{serve,route,install,dashboard-user}")
         for key, (help_text, _) in commands.items():
             sub.add_parser(key, help=help_text, add_help=False)
         parser.print_help()

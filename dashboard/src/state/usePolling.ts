@@ -8,14 +8,15 @@ export interface PollResult<T> {
 }
 
 /**
- * Polls `fetcher` every `intervalMs`, pausing while `paused` is true so an
- * in-progress edit (e.g. the settings form) is never clobbered by a refresh.
+ * Polls `fetcher` every `intervalMs` while `paused` is false. `enabled=false`
+ * skips requests entirely (e.g. management data before sign-in).
  */
 export function usePolling<T>(
   fetcher: () => Promise<T>,
   intervalMs: number,
   paused: boolean,
   onUnauthorized?: () => void,
+  enabled = true,
 ): PollResult<T> {
   const [data, setData] = useState<T | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -44,13 +45,14 @@ export function usePolling<T>(
   }, [])
 
   useEffect(() => {
+    if (!enabled) return
     void refresh()
     if (paused) return
     const id = window.setInterval(() => {
       void refresh()
     }, intervalMs)
     return () => window.clearInterval(id)
-  }, [refresh, intervalMs, paused])
+  }, [refresh, intervalMs, paused, enabled])
 
   return { data, error, loading, refresh }
 }

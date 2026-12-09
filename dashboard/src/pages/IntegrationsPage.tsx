@@ -1,0 +1,305 @@
+import { useCallback, useEffect, useState } from 'react'
+import type { FormEvent } from 'react'
+import { Copy, ExternalLink } from 'lucide-react'
+import { toast } from 'sonner'
+import { api, ApiError } from '@/api/client'
+import type { DeviceLogin, IntegrationId, IntegrationState, IntegrationsStatus } from '@/api/types'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Empty } from '@/components/app/Empty'
+import { Field } from '@/components/app/Field'
+import { PageHeader } from '@/components/app/PageHeader'
+import { Panel } from '@/components/app/Panel'
+import { StatusDot } from '@/components/app/StatusDot'
+import { formatRelative } from '@/lib/format'
+import { useSession } from '@/state/session-context'
+import { usePolling } from '@/state/usePolling'
+
+const ORDER: IntegrationId[] = ['openai-codex', 'claude-code', 'opencode-go', 'openrouter']
+
+const HOST_COMMAND: Partial<Record<IntegrationId, string>> = {
+  'openai-codex': 'codex login --device-auth',
+  'opencode-go': 'opencode-console login',
+  'claude-code': 'claude auth login',
+}
+
+const STATE_LABEL: Record<string, string> = {
+  signed_in: 'Signed in',
+  signed_out: 'Signed out',
+  key_verified: 'Key verified',
+  configured: 'Key saved',
+  missing: 'No key',
+  cli_missing: 'CLI not installed',
+}
+
+export function IntegrationsPage() {
+  const session = useSession()
+  const fetchStatus = useCallback(() => api.integrationsStatus(), [])
+  const status = usePolling<IntegrationsStatus>(fetchStatus, 60_000, false, session.expire)
+  const [device, setDevice] = useState<IntegrationId | null>(null)
+
+  return (
+    <>
+      <PageHeader
+        title="Integrations"
+        description="Sign-ins and keys on the router host. Status reflects the CLI on the host, not a test request"
+        actions={
+          <Button variant="secondary" size="sm" onClick={() => void status.refresh()}>
+            Check again
+          </Button>
+        }
+      />
+      {status.loading ? (
+        <Panel>
+          <Empty>Checking each CLI</Empty>
+        </Panel>
+      ) : !status.data ? (
+        <Panel>
+          <Empty>{status.error ?? 'Status unavailable'}</Empty>
+        </Panel>
+      ) : (
+        <div className="grid gap-3 lg:grid-cols-2">
+          {ORDER.map((id) => {
+            const info = status.data?.[id]
+            if (!info) return null
+            return id === 'openrouter' ? (
+              <OpenRouterCard key={id} info={info} onChanged={status.refresh} />
+            ) : (
+              <SubscriptionCard key={id} id={id} info={info} onSignIn={() => setDevice(id)} />
+            )
+          })}
+        </div>
+      )}
+      <DeviceLoginDialog
+        provider={device}
+        label={device ? status.data?.[device]?.label ?? device : ''}
+        onClose={() => {
+          setDevice(null)
+          void status.refresh()
+        }}
+      />
+    </>
+  )
+}
+
+function Head({ info }: { info: IntegrationState }) {
+  const ok = info.signed_in || info.state === 'key_verified'
+  return <StatusDot tone={ok ? 'live' : 'off'} label={STATE_LABEL[info.state] ?? info.state} />
+}
+
+function SubscriptionCard({ id, info, onSignIn }: { id: IntegrationId; info: IntegrationState; onSignIn: () => void }) {
+  return (
+    <Panel title={info.label} description={info.note} actions={<Head info={info} />}>
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="text-[13px] text-muted-foreground">
+          Subscription
+          {info.credentials && info.credentials.length ? ` · ${info.credentials.join(', ').replace('api_key', 'API key').replace('console', 'Console sign-in')}` : ''}
+        </span>
+        <div className="ml-auto">
+          {info.device_login ? (
+            id === 'openai-codex' && info.signed_in ? (
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button variant="secondary" size="sm">
+                    Sign in again
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Replace the Codex sign-in</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      Codex drops the current sign-in as soon as a new one starts. If you do not finish, the previous one
+                      is put back
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Keep current</AlertDialogCancel>
+                    <AlertDialogAction onClick={onSignIn}>Start sign-in</AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            ) : (
+              <Button variant={info.signed_in ? 'secondary' : 'default'} size="sm" onClick={onSignIn}>
+                {info.signed_in ? 'Sign in again' : 'Sign in'}
+              </Button>
+            )
+          ) : (
+            <span className="text-[12px] text-muted-foreground">
+              On the host: <code className="rounded-md bg-muted px-2 py-1 font-mono text-subtle">{HOST_COMMAND[id]}</code>
+            </span>
+          )}
+        </div>
+      </div>
+    </Panel>
+  )
+}
+
+function OpenRouterCard({ info, onChanged }: { info: IntegrationState; onChanged: () => Promise<void> }) {
+  const [key, setKey] = useState('')
+  const [busy, setBusy] = useState(false)
+  const run = async (fn: () => Promise<unknown>, done: string) => {
+    setBusy(true)
+    try {
+      await fn()
+      toast.success(done)
+      await onChanged()
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Action failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+  const save = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const value = key
+    setKey('')
+    void run(() => api.setOpenRouterKey(value), 'Key verified and saved')
+  }
+  return (
+    <Panel title={info.label} description={info.note} actions={<Head info={info} />}>
+      <form onSubmit={save} className="grid gap-3">
+        <Field label={info.signed_in ? 'Replace API key' : 'API key'} hint={info.verified_at ? `Last verified ${formatRelative(info.verified_at)}` : undefined}>
+          {(id, describedBy) => (
+            <div className="flex gap-2">
+              <Input
+                id={id}
+                type="password"
+                autoComplete="off"
+                placeholder="sk-or-"
+                className="font-mono"
+                aria-describedby={describedBy}
+                value={key}
+                onChange={(e) => setKey(e.target.value.trim())}
+              />
+              <Button type="submit" disabled={busy || !key}>
+                Verify and save
+              </Button>
+            </div>
+          )}
+        </Field>
+        {info.signed_in ? (
+          <div className="flex gap-2">
+            <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => void run(() => api.verifyOpenRouterKey(), 'OpenRouter accepted the key')}>
+              Verify current key
+            </Button>
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button type="button" variant="ghost" size="sm" disabled={busy}>
+                  Remove key
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Remove the OpenRouter key</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    Jev decisions, the budget route and free models stop until a key is saved again
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>Cancel</AlertDialogCancel>
+                  <AlertDialogAction onClick={() => void run(() => api.removeOpenRouterKey(), 'Key removed')}>Remove</AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          </div>
+        ) : null}
+      </form>
+    </Panel>
+  )
+}
+
+function DeviceLoginDialog({ provider, label, onClose }: { provider: IntegrationId | null; label: string; onClose: () => void }) {
+  const [job, setJob] = useState<DeviceLogin | null>(null)
+  const [prevProvider, setPrevProvider] = useState(provider)
+  if (provider !== prevProvider) {
+    setPrevProvider(provider)
+    setJob(null)
+  }
+
+  useEffect(() => {
+    if (!provider) return
+    let alive = true
+    api
+      .startDeviceLogin(provider)
+      .then((next) => alive && setJob(next))
+      .catch((err) => {
+        if (alive) setJob({ state: 'failed', message: err instanceof ApiError ? err.message : 'Could not start sign-in' })
+      })
+    return () => {
+      alive = false
+    }
+  }, [provider])
+
+  const waiting = job?.state === 'starting' || job?.state === 'waiting'
+  useEffect(() => {
+    if (!provider || !waiting) return
+    const id = window.setInterval(() => {
+      api.deviceLogin(provider).then(setJob).catch(() => undefined)
+    }, 3000)
+    return () => window.clearInterval(id)
+  }, [provider, waiting])
+
+  const close = () => {
+    if (provider && waiting) void api.cancelDeviceLogin(provider)
+    onClose()
+  }
+
+  return (
+    <Dialog open={provider !== null} onOpenChange={(open) => !open && close()}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Sign in to {label}</DialogTitle>
+          <DialogDescription>Open the link on any device, sign in and enter the code. This window updates when the host is signed in</DialogDescription>
+        </DialogHeader>
+        {!job || job.state === 'starting' ? (
+          <p className="py-6 text-center text-[13px] text-muted-foreground">Starting the CLI on the router host</p>
+        ) : job.state === 'waiting' ? (
+          <div className="grid gap-4 py-2">
+            <div className="rounded-lg border bg-muted/40 px-4 py-5 text-center">
+              <p className="text-[12px] text-muted-foreground">One-time code</p>
+              <p className="mt-1 font-mono text-[28px] leading-8 tracking-[0.08em]">{job.code}</p>
+            </div>
+            <div className="flex gap-2">
+              <Button asChild className="flex-1">
+                <a href={job.url ?? '#'} target="_blank" rel="noreferrer noopener">
+                  <ExternalLink /> Open sign-in page
+                </a>
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(job.code ?? '')
+                  toast.success('Code copied')
+                }}
+              >
+                <Copy /> Copy code
+              </Button>
+            </div>
+            <p className="truncate font-mono text-[12px] text-muted-foreground">{job.url}</p>
+          </div>
+        ) : (
+          <div className="py-4">
+            <StatusDot tone={job.state === 'complete' ? 'live' : 'warn'} label={job.message ?? job.state} />
+          </div>
+        )}
+        <DialogFooter>
+          <Button variant={waiting ? 'ghost' : 'default'} onClick={close}>
+            {waiting ? 'Cancel sign-in' : 'Done'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}

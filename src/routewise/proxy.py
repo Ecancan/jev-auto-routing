@@ -47,6 +47,8 @@ DASHBOARD_MIME_TYPES = {
     ".svg": "image/svg+xml",
     ".ico": "image/x-icon",
     ".png": "image/png",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
     ".json": "application/json; charset=utf-8",
     ".webmanifest": "application/manifest+json",
 }
@@ -671,7 +673,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle_post(self):
         if not management.local_request(self):
             return self.send_json(403, {"error": {"message": "same-origin loopback required"}})
-        if self.path != "/api/session" and not management.authorized(self):
+        if self.path not in management.UNAUTHENTICATED_POSTS and not management.authorized(self):
             return self.send_json(401, {"error": {"message": "invalid local bearer token"}})
         try:
             size = int(self.headers.get("Content-Length", "0"))
@@ -935,6 +937,8 @@ def main(argv=None):
     Handler.local_token = paths.token_file().read_text(encoding="utf-8").strip()
     if not Handler.local_token:
         raise RuntimeError("Empty local proxy token")
+    from . import dashboard_users
+    dashboard_users.ensure_seeded()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     with ThreadingHTTPServer((HOST, args.port), Handler) as server:
         LOG.info("listening on %s:%s; key available=%s", HOST, args.port, bool(Handler.key))

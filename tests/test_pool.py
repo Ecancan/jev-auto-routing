@@ -33,6 +33,30 @@ class PoolTests(unittest.TestCase):
         ranked = pool.rank("coding", "hard", MATRIX, CFG, shares=even_shares())
         self.assertNotIn("oc-blocked", [c.model for c in ranked])
 
+    def test_family_rule_drops_claude_and_gpt_from_wrong_providers(self):
+        matrix = MATRIX + [
+            {"provider": "opencode-console", "model": "opencode-go/claude-haiku-5-5",
+             "available": True, "quota_cost": 0.1, "quality": {"coding": 0.99, "general": 0.99}},
+            {"provider": "opencode-console", "model": "opencode-go/gpt-6-luna",
+             "available": True, "quota_cost": 0.1, "quality": {"coding": 0.99, "general": 0.99}},
+            {"provider": "openrouter", "model": "anthropic/claude-opus-4.6",
+             "available": True, "quota_cost": 0.0, "quality": {"coding": 0.99, "general": 0.99}},
+            {"provider": "openrouter", "model": "openai/gpt-5",
+             "available": True, "quota_cost": 0.0, "quality": {"coding": 0.99, "general": 0.99}},
+        ]
+        cfg = {"routing_mode": "subscription_pool",
+               "pool": {"target_share": {"openai-codex": 0.25, "anthropic": 0.25,
+                                         "opencode-console": 0.25, "openrouter": 0.25}}}
+        ranked = pool.rank("coding", "hard", matrix, cfg, shares=even_shares())
+        models = {(c.provider, c.model) for c in ranked}
+        self.assertNotIn(("opencode-console", "opencode-go/claude-haiku-5-5"), models)
+        self.assertNotIn(("opencode-console", "opencode-go/gpt-6-luna"), models)
+        self.assertNotIn(("openrouter", "anthropic/claude-opus-4.6"), models)
+        self.assertNotIn(("openrouter", "openai/gpt-5"), models)
+        # The family-correct rows survive.
+        self.assertIn(("anthropic", "claude-big"), models)
+        self.assertIn(("openai-codex", "gpt-big"), models)
+
     def test_overused_subscription_loses_to_comparable_one(self):
         # Codex has done 70 % of recent work: its slightly better model must yield to Claude.
         shares = {DAY: {"openai-codex": 0.70, "anthropic": 0.15, "opencode-console": 0.15}}

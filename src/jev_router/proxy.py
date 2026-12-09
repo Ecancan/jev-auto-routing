@@ -118,6 +118,30 @@ def user_text(message):
     return ""
 
 
+# Kullanıcının mevcut model/yanıt hakkında başarısızlık bildirdiği mesaj türleri.
+# Aynı task içinde olsa bile bu sinyal gelirse Jev modeli yeniden karar verebilir;
+# 3 sinyalda boughten ücretsiz modele düşülür (abonelik kotası korunur).
+FAILURE_SIGNALS = (
+    # Türkçe
+    "yapamıyorsun", "yapamadın", "yapamıyor", "olmadı", "olmuyor",
+    "çalışmadı", "çalışmıyor", "işlemedi", "işlemiyor", "hata verdi",
+    "hata veriyor", "bozuk", "bozuldu", "yapılmadı", "hatalı",
+    # İngilizce
+    "you can't", "you cannot", "cant", "cannot", "didn't work", "didnt work",
+    "doesn't work", "doesnt work", "not working", "stopped working",
+    "no longer working", "still not working", "this doesn't work",
+    "it doesn't work", "it didn't work", "does not work", "failed",
+    "failure", "broken", "broke", "not functioning",
+    "doesn't function", "does not function", "it's broken", "its broken",
+)
+
+
+def is_failure_signal(text: str) -> bool:
+    """True when the user reports the current model/answer doesn't work."""
+    lowered = text.lower()
+    return any(signal in lowered for signal in FAILURE_SIGNALS)
+
+
 def session_key(body, headers):
     explicit = headers.get("X-Jev-Session", "")
     if explicit:
@@ -223,14 +247,40 @@ def real_limits(ttl=120, providers=None):
     if _LIMIT_CACHE.get("key") == providers and now - _LIMIT_CACHE["ts"] < ttl:
         return _LIMIT_CACHE["data"]
     data = {}
+    # Claude subscription windows come from claude_usage (OAuth usage API);
+    # OpenCode Console Go models report through opencode.go's own usage endpoint
+    # (https://opencode.ai/inference/go/v1/usage); everything else still uses
+    # Hermes's fetch_account_usage. All of them fail open: a provider with no
+    # readable windows balances on ledger share + live 429 signals.
+    from . import claude_usage
+    from . import go_subscription
     try:
         from agent.account_usage import fetch_account_usage
     except ImportError:
         fetch_account_usage = None
     for provider in providers:
-        if fetch_account_usage is None:
-            break
         try:
+            if provider == "anthropic":
+                usage = claude_usage.fetch_oauth_usage()
+                if usage is not None:
+                    wins = [w for w in usage.get("windows", [])
+                            if w.get("scope", "account") == "account"]
+                    extra = usage.get("extra_usage") or {}
+                    if extra.get("used_percent") is not None:
+                        wins = wins + [{"label": "Extra usage",
+                                        "used_percent": extra["used_percent"],
+                                        "reset_at": None}]
+                    if wins:
+                        data[provider] = wins
+                continue
+            if provider in ("opencode-console", "opencode-go"):
+                usage = go_subscription.fetch_usage_windows()
+                wins = usage.get("windows", []) if isinstance(usage, dict) else []
+                if wins:
+                    data[provider] = wins
+                continue
+            if fetch_account_usage is None:
+                continue
             snap = fetch_account_usage(provider, read_only=True)
             if snap is not None and snap.available:
                 # Model-scoped windows (e.g. Claude "Opus week") cap one family, not the account.
@@ -291,15 +341,19 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, tur
     if sid is None:
         sid = session_key(body, headers)
     prior = states.get(sid)
-    if prior and (not users or latest == prior["last_user"]):
+    prior_failure_count = int((prior or {}).get("failure_count", 0)) if prior else 0
+    failure_signal = bool(latest.strip()) and is_failure_signal(latest)
+    # Identical repeat of the same user message: keep the prior decision unless it is
+    # a fresh failure report, in which case Jev re-decides the model below.
+    if prior and (not users or latest == prior["last_user"]) and not failure_signal:
         return prior["decision"]
     # A tool-only continuation belongs to the last decision. Do not let a tool
     # result become a new user prompt sent to Jev.
     if not latest.strip():
         route, _ = router.pick_subscription(cfg)
         decision = {"route": "subscription", "provider": route["provider"],
-                    "model": route["model"], "reason": "no_text"}
-        states[sid] = {"decision": decision, "last_user": latest, "task": ""}
+                    "model": route["model"], "reason": "no_text", "failure_count": 0}
+        states[sid] = {"decision": decision, "last_user": latest, "task": "", "failure_count": 0}
         return decision
     state = {sid: {"route": prior["decision"]["route"], "task": prior["task"]}} if prior else {}
     captured_usage = []
@@ -310,6 +364,12 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, tur
     decision = router.resolve(latest, sid, cfg, state, key,
                               credits_checker=router.openrouter_balance, usage_sink=sink_with_capture,
                               decision_chat_fn=decision_chat_fn)
+    # A failure-type user message ("yapamıyorsun", "olmadı", "çalışmadı", ...)
+    # voids the same-task model pin: Jev re-decides the model even on the same task.
+    if failure_signal:
+        prior_failure_count += 1
+        decision["reason"] = "failure_signal"
+        decision["model_reason"] = "failure_redecision"
     if pool_mode(cfg):
         # Every new user prompt is re-decided across the whole pool (no same-task pinning);
         # tool-call continuations of the same prompt returned the prior decision above.
@@ -332,9 +392,14 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, tur
             decision["model"], decision["model_reason"] = select_upstream(
                 latest, decision, cfg, key, bool(body.get("tools")), usage_sink=sink_with_capture)
             state[sid]["route"] = "budget"
-    elif prior and decision["reason"] == "same_task" and decision["provider"] == prior["decision"]["provider"]:
-        decision["model"] = prior["decision"]["model"]
-        decision["model_reason"] = "same_task"
+    elif prior and decision.get("reason") == "same_task" and decision.get("provider") == prior["decision"].get("provider"):
+        if failure_signal:
+            # Aynı task ama kullanıcı başarısızlık bildirdi: modeli sabitleme, yeni model seç.
+            decision["model"], decision["model_reason"] = select_upstream(
+                latest, decision, cfg, key, bool(body.get("tools")), usage_sink=sink_with_capture)
+        else:
+            decision["model"] = prior["decision"]["model"]
+            decision["model_reason"] = "same_task"
     else:
         try:
             decision["model"], decision["model_reason"] = select_upstream(
@@ -351,6 +416,7 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, tur
             state[sid]["route"] = "subscription"
     if cfg.get("fallback_free_only", False) and decision.get("route") == "budget":
         decision = free_fallback(body, decision, cfg, key, usage_sink=sink_with_capture)
+    decision["failure_count"] = prior_failure_count if failure_signal else 0
     decision = delegate_to_claude_worker(decision, cfg)
     # One ledger entry per real decision API response, including model selection.
     for usage in captured_usage:
@@ -358,7 +424,8 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, tur
                      decision.get("reason", ""), decision.get("model_reason", ""), decision["route"], usage,
                      "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported",
                      turn_id=turn_id)
-    states[sid] = {"decision": decision, "last_user": latest, "task": state[sid]["task"]}
+    states[sid] = {"decision": decision, "last_user": latest, "task": state[sid]["task"],
+                   "failure_count": decision.get("failure_count", 0)}
     return decision
 
 
@@ -535,7 +602,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not management.local_request(self):
             return self.send_json(403, {"error": {"message": "loopback host required"}})
-        if self.path.startswith("/api/") and management.get(self):
+        if self.path.startswith("/api/") and self.path != "/api/limits" and management.get(self):
             return
         if self.path == "/dashboard":
             return self.serve_dashboard_index()
@@ -553,6 +620,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, stats)
         if self.path == "/api/config":
             return self.send_json(200, self.get_config())
+        if self.path == "/api/limits":
+            cfg = self.get_config() or {}
+            providers = tuple((cfg.get("pool") or {}).get("target_share", {}).keys() or ("openai-codex",))
+            return self.send_json(200, real_limits(providers=providers))
         if self.path == "/api/integrations/status":
             return self.send_json(200, self.integrations_status())
         if self.path in ("/health", "/v1/models"):

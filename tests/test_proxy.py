@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from jev_router import proxy, router
+from jev_router import claude_usage, go_subscription
 
 
 def _hermes_agent_available() -> bool:
@@ -70,7 +71,7 @@ class ProxyTests(unittest.TestCase):
     def test_run_subscription_fails_over_on_quota_error(self):
         cfg = {**self.cfg, "routes": {**self.cfg["routes"], "subscription": [
             {"provider": "openai-codex", "model": "gpt-5-codex", "credential": "openai-codex"},
-            {"provider": "opencode-console", "model": "claude-sonnet-5-5", "credential": "opencode-go"},
+            {"provider": "opencode-console", "model": "opencode-go/kimi-k3.1-pro", "credential": "opencode-go"},
         ]}}
         handler = proxy.Handler.__new__(proxy.Handler)
         handler.cfg = cfg
@@ -90,7 +91,7 @@ class ProxyTests(unittest.TestCase):
              patch.object(proxy.auth_health, "record_failure") as record_failure_mock:
             payload = handler.run_subscription(body, decision, "sid1")
         self.assertEqual(payload["choices"][0]["message"]["content"], "hello")
-        sub_mock.assert_called_once_with("opencode-console", "claude-sonnet-5-5", body)
+        sub_mock.assert_called_once_with("opencode-console", "opencode-go/kimi-k3.1-pro", body)
         record_failure_mock.assert_called_once_with("openai-codex", backoff=900)
 
     def test_run_subscription_degrades_to_budget_when_all_exhausted(self):
@@ -245,18 +246,27 @@ class OpenCodeTransportTests(unittest.TestCase):
         import datetime as dt
         from types import SimpleNamespace as N
         reset = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)
+        reset_at = reset.timestamp()
         snaps = {
-            "anthropic": N(available=True, windows=[N(label="Current session", used_percent=40, reset_at=reset, scope="account"),
-                                                    N(label="Opus week", used_percent=99, reset_at=reset, scope="model")]),
-            "opencode-go": N(available=True, windows=[N(label="Rolling window", used_percent=5, reset_at=reset, scope="account")]),
+            "openai-codex": N(available=True, windows=[N(label="Roll", used_percent=30,
+                                                         reset_at=reset, scope="account")]),
         }
+        claude_windows = {"windows": [
+            {"label": "Current session", "used_percent": 40, "reset_at": reset_at, "scope": "account"},
+            {"label": "Opus week", "used_percent": 99, "reset_at": reset_at, "scope": "model"},
+        ], "extra_usage": {"used_percent": 10}}
+        go_windows = {"windows": [{"label": "Go rolling (5h)", "used_percent": 5,
+                                   "reset_at": None, "scope": "account"}]}
         import agent.account_usage as au
         proxy._LIMIT_CACHE.update(ts=0.0, data={})
-        with patch.object(au, "fetch_account_usage", side_effect=lambda p, read_only=True: snaps.get(p)):
-            data = proxy.real_limits(ttl=0, providers=("openai-codex", "anthropic", "opencode-go"))
-        self.assertNotIn("openai-codex", data)
-        self.assertEqual([w["label"] for w in data["anthropic"]], ["Current session"])
-        self.assertEqual(data["opencode-go"][0]["used_percent"], 5)
+        with patch.object(au, "fetch_account_usage", side_effect=lambda p, read_only=True: snaps.get(p)), \
+             patch.object(claude_usage, "fetch_oauth_usage", return_value=claude_windows), \
+             patch.object(go_subscription, "fetch_usage_windows", return_value=go_windows):
+            data = proxy.real_limits(ttl=0, providers=("openai-codex", "anthropic", "opencode-console"))
+        self.assertEqual([w["label"] for w in data["anthropic"]], ["Current session", "Extra usage"])
+        self.assertEqual(data["openai-codex"][0]["used_percent"], 30)
+        self.assertEqual(data["opencode-console"][0]["used_percent"], 5)
+        self.assertEqual(data["opencode-console"][0]["label"], "Go rolling (5h)")
 
     @unittest.skipUnless(HERMES_AGENT, "Hermes's agent package is not on sys.path")
     def test_limit_cache_is_per_provider_set(self):
@@ -264,10 +274,10 @@ class OpenCodeTransportTests(unittest.TestCase):
         proxy._LIMIT_CACHE.update(ts=0.0, data={}, key=None)
         calls = []
         with patch.object(au, "fetch_account_usage", side_effect=lambda p, read_only=True: calls.append(p)):
-            proxy.real_limits(providers=("openai-codex",))
-            proxy.real_limits(providers=("openai-codex",))          # cached
+            proxy.real_limits(providers=("openai-codex",))       # empty cache -> fetch
+            proxy.real_limits(providers=("openai-codex",))       # same set -> cached, no fetch
             proxy.real_limits(providers=("openai-codex", "anthropic"))  # different set -> refetch
-        self.assertEqual(calls, ["openai-codex", "openai-codex", "anthropic"])
+        self.assertEqual(calls, ["openai-codex", "openai-codex", "openai-codex"])
 
 
 if __name__ == "__main__":

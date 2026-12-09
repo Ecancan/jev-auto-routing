@@ -61,13 +61,13 @@ class RouterTests(unittest.TestCase):
     def test_pick_subscription_skips_cooling_down_candidate(self):
         cfg = {**CFG, 'routes': {**CFG['routes'], 'subscription': [
             {'provider': 'openai-codex', 'model': 'gpt-5-codex', 'credential': 'openai-codex'},
-            {'provider': 'opencode-console', 'model': 'claude-sonnet-5', 'credential': 'opencode-go'},
+            {'provider': 'anthropic', 'model': 'claude-sonnet-5', 'credential': 'anthropic'},
         ]}}
         health = {'openai-codex': {'ok': False, 'retry_after': None}}
         from jev_router.auth_health import is_available as real_is_available
         candidate, healthy = router.pick_subscription(cfg, health=health, is_available=real_is_available)
         self.assertTrue(healthy)
-        self.assertEqual(candidate['provider'], 'opencode-console')
+        self.assertEqual(candidate['provider'], 'anthropic')
 
     def test_pick_subscription_all_down_returns_first_as_degraded(self):
         cfg = {**CFG, 'routes': {**CFG['routes'], 'subscription': [
@@ -157,11 +157,13 @@ class RouterTests(unittest.TestCase):
         result = router.resolve('Simple task', 's', CFG, {}, 'secret', opener(), credits_checker=broken)
         self.assertEqual(result['reason'], 'openrouter_credit_check_failed')
 
-    def test_premium_approved_routes_to_claude(self):
+    def test_premium_approved_routes_to_codex(self):
+        # Family rule: premium can no longer be an OpenRouter Claude id;
+        # the shipped example now routes premium to the Codex subscription.
         cfg = {**CFG, 'premium_enabled': True}
         result = router.resolve('Hard architecture review', 'new', cfg, {}, 'secret', opener('premium'), credits_checker=lambda _key: 10)
-        self.assertEqual(result['provider'], 'openrouter')
-        self.assertEqual(result['model'], 'anthropic/claude-opus-4.6')
+        self.assertEqual(result['provider'], 'openai-codex')
+        self.assertEqual(result['model'], 'gpt-6.2-sol')
 
     def test_premium_guard_prevents_unapproved_spend(self):
         result = router.resolve('Deep design review', 'new', CFG, {}, 'secret', opener('premium'))

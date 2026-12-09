@@ -6,8 +6,8 @@
       "model": "typesafe/jev-1.13"
     },
     {
-      "provider": "opencode-go",
-      "model": "claude-haiku-5-5"
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5"
     },
     {
       "provider": "opencode-go",
@@ -55,8 +55,8 @@
       "model": "deepseek/deepseek-v3.2"
     },
     "premium": {
-      "provider": "openrouter",
-      "model": "anthropic/claude-opus-4.6"
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol"
     }
   },
   "routing_mode": "subscription_pool",

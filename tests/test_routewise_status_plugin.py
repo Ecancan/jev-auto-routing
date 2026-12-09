@@ -87,3 +87,12 @@ def test_errors_are_reported_not_faked():
     assert "ulaşılamadı" in report.build("", opener=Opener({}, fail=OSError("down")))
     assert "ledger bulunamadı" in report.build("", opener=Opener({"/api/usage": {"available": False}, "/api/limits": {}}))
     assert report.build("help").startswith("/routewise")
+
+
+def test_limits_show_reset_and_observation_age():
+    now = int(__import__("time").time())
+    limits = {"openai-codex": [{"label": "Codex weekly", "used_percent": 100, "reset_at": now + 3600}],
+              "claude-code": [{"label": "Claude 5h", "used_percent": 21, "reset_at": now + 60, "observed_at": now - 600}]}
+    text = report.build("limits", opener=Opener({"/api/limits": limits}))
+    assert "Codex weekly %100 (sıfırlanma" in text
+    assert "Claude 5h %21" in text and "son ölçüm 10dk önce" in text

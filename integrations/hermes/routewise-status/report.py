@@ -74,18 +74,41 @@ def _window(arg):
     return 24
 
 
+def _when(value):
+    """Epoch seconds or ISO-8601 -> 'dd.mm HH:MM' (local), else None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return time.strftime("%d.%m %H:%M", time.localtime(value))
+    if isinstance(value, str) and value:
+        try:
+            from datetime import datetime
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%d.%m %H:%M")
+        except ValueError:
+            return None
+    return None
+
+
+def _age(ts):
+    minutes = max(0, int((time.time() - ts) // 60))
+    return f"{minutes}dk" if minutes < 120 else f"{minutes // 60}s"
+
+
 def _limits_lines(limits):
     out = []
     if not isinstance(limits, dict) or not limits:
         return ["Kota: bilinmiyor (sunucu limit verisi döndürmedi)"]
     for provider, windows in sorted(limits.items()):
         windows = windows.get("windows") if isinstance(windows, dict) else windows
-        parts = []
+        parts, observed = [], None
         for w in windows or []:
             pct = w.get("used_percent")
             if isinstance(pct, (int, float)) and not isinstance(pct, bool):
-                parts.append(f"{w.get('label', '?')} %{pct:.0f}")
-        out.append(f"• {provider}: " + (", ".join(parts) if parts else "bilinmiyor"))
+                reset = _when(w.get("reset_at"))
+                parts.append(f"{w.get('label', '?')} %{pct:.0f}" + (f" (sıfırlanma {reset})" if reset else ""))
+                observed = w.get("observed_at") or observed
+        line = f"• {provider}: " + (", ".join(parts) if parts else "bilinmiyor")
+        if observed:
+            line += f" · son ölçüm {_age(observed)} önce"
+        out.append(line)
     return out
 
 

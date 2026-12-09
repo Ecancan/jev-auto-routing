@@ -38,6 +38,21 @@ class AccountHTTPTests(unittest.TestCase):
         # API clients keep using the bearer token.
         self.assertEqual(self.request('/api/config')[0], 200)
 
+    def test_capability_matrix_is_a_signed_in_read(self):
+        self.assertEqual(self.request('/api/matrix', auth=False)[0], 401)
+        row = {'provider': 'openai-codex', 'model': 'gpt-x', 'available': True, 'quality': {'coding': 0.8},
+               'imputed': [], 'blended_usd_per_m': 2.0, 'free': False, 'quota_cost': 0.4}
+        paths.matrix_json().parent.mkdir(parents=True, exist_ok=True)
+        paths.matrix_json().write_text(json.dumps({'generated_at': 1, 'workloads': ['coding'],
+                                                   'benchmarks': {}, 'models': [row]}))
+        code, data, _ = self.request('/api/matrix')
+        self.assertEqual(code, 200)
+        body = json.loads(data)
+        self.assertEqual(body['models'], [row])
+        self.assertEqual(body['workloads'], ['coding'])
+        self.assertIn('pool_providers', body)
+        self.assertIn('matrix_stale', body)
+
     def test_seeded_account_signs_in_and_is_asked_to_change_password(self):
         code, user, cookie = self.login()
         self.assertEqual(code, 200)

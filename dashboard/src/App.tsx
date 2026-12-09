@@ -3,6 +3,7 @@ import {
   Activity,
   ChevronsUpDown,
   Gauge,
+  Grid3x3,
   KeyRound,
   LayoutDashboard,
   Lock,
@@ -58,6 +59,7 @@ import { LimitsPage } from '@/pages/LimitsPage'
 import { EvolutionPage } from '@/pages/EvolutionPage'
 import { RoutingPage } from '@/pages/RoutingPage'
 import { PoolPage } from '@/pages/PoolPage'
+import { MatrixPage } from '@/pages/MatrixPage'
 import { WorkerPage } from '@/pages/WorkerPage'
 import { IntegrationsPage } from '@/pages/IntegrationsPage'
 import { AccessPage } from '@/pages/AccessPage'
@@ -85,6 +87,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
     items: [
       { id: 'routing', label: 'Routes and decisions', icon: Workflow },
       { id: 'pool', label: 'Subscription pool', icon: Network },
+      { id: 'matrix', label: 'Capability matrix', icon: Grid3x3 },
       { id: 'worker', label: 'Claude Code worker', icon: Server },
       { id: 'integrations', label: 'Integrations', icon: PlugZap },
     ],
@@ -215,6 +218,8 @@ function Page({ id, stats }: { id: PageId; stats: ReturnType<typeof usePolling<S
       return <RoutingPage />
     case 'pool':
       return <PoolPage />
+    case 'matrix':
+      return <MatrixPage />
     case 'worker':
       return <WorkerPage />
     case 'integrations':

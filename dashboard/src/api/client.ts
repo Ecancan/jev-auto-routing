@@ -9,6 +9,7 @@ import type {
   IntegrationId,
   IntegrationsStatus,
   LimitsResponse,
+  MatrixResponse,
   MatrixStatus,
   RouterConfig,
   StatsResponse,
@@ -100,6 +101,9 @@ export const api = {
   },
   setMachineLabel(machine: string): Promise<SystemInfo> {
     return call('/api/system', { machine })
+  },
+  matrix(): Promise<MatrixResponse> {
+    return call('/api/matrix')
   },
   refreshMatrix(): Promise<MatrixStatus & { started: boolean }> {
     return call('/api/matrix/refresh', {})

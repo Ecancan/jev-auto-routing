@@ -292,6 +292,39 @@ export interface EvolutionRow extends EvolutionWindowStats {
   min_sample: number
 }
 
+export interface MatrixModel {
+  provider: string
+  model: string
+  available: boolean
+  probe_error?: string
+  benchmark_slugs?: string[]
+  /** Percentile 0–1 among benchmarked models, per workload. */
+  quality: Record<string, number>
+  /** Workloads whose score was estimated because no benchmark covered the model. */
+  imputed?: string[]
+  blended_usd_per_m?: number | null
+  free?: boolean
+  /** Relative plan burn, 0 cheapest to 1 most expensive. */
+  quota_cost?: number
+  cost_imputed?: boolean
+}
+
+export interface MatrixBenchmark {
+  metric: string
+  source: string
+  population: number
+}
+
+export interface MatrixResponse extends MatrixStatus {
+  generated_at: number | null
+  workloads: string[]
+  benchmarks: Record<string, MatrixBenchmark>
+  models: MatrixModel[]
+  pool_providers: string[]
+  routing_mode: string
+  fallback_free_only: boolean
+}
+
 export interface EvolutionResponse {
   rows: EvolutionRow[]
 }

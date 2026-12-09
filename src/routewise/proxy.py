@@ -231,9 +231,13 @@ def pool_credential(cfg, provider):
     return provider
 
 
-def matrix_rows(cfg):
+def matrix_path(cfg):
     override = (cfg.get("pool") or {}).get("matrix")
-    path = Path(override) if override and os.path.isabs(override) else paths.matrix_json()
+    return Path(override) if override and os.path.isabs(override) else paths.matrix_json()
+
+
+def matrix_rows(cfg):
+    path = matrix_path(cfg)
     mtime = path.stat().st_mtime
     if _MATRIX_CACHE["mtime"] != mtime:
         _MATRIX_CACHE.update(mtime=mtime, rows=pool.load_matrix(path))
@@ -653,6 +657,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, stats)
         if self.path == "/api/config":
             return self.send_json(200, self.get_config())
+        if self.path == "/api/matrix":
+            # Signed-in read (management.get): the capability matrix as built, plus which
+            # providers the pool routes to, so the dashboard can say what each row is used for.
+            cfg = self.get_config() or {}
+            try:
+                data = json.loads(matrix_path(cfg).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            return self.send_json(200, {
+                "generated_at": data.get("generated_at"),
+                "workloads": data.get("workloads") or [],
+                "benchmarks": data.get("benchmarks") or {},
+                "models": data.get("models") or [],
+                "pool_providers": sorted(pool.settings(cfg)["target_share"]),
+                "routing_mode": cfg.get("routing_mode", "legacy"),
+                "fallback_free_only": bool(cfg.get("fallback_free_only")),
+                **matrix_refresh.matrix_status(self.cfg),
+            })
         if self.path == "/api/limits":
             cfg = self.get_config() or {}
             providers = tuple((cfg.get("pool") or {}).get("target_share", {}).keys() or ("openai-codex",))

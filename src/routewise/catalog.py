@@ -223,3 +223,52 @@ def openrouter_models(key, workload, policy, fallback, tools_required=True):
     new = sorted(eligible, key=lambda m: m.get("created") or 0, reverse=True)[:2]
     preferred = [m for m in eligible if m["id"] == fallback]
     return list({m["id"]: m for m in [*ranked, *cheap, *new, *preferred]}.values()), scores
+
+
+_CREDIT_CACHE = {"ts": 0.0, "data": None}
+
+
+def openrouter_limits(key, ttl=120, opener=None):
+    """OpenRouter account credit + key spend as limit entries (read-only, fail-open).
+
+    ``/api/v1/credits`` gives the account balance; ``/api/v1/key`` gives this key's
+    spend, optional spend cap and the free-model daily request allowance."""
+    if not key:
+        return None
+    now = time.time()
+    if _CREDIT_CACHE["data"] is not None and now - _CREDIT_CACHE["ts"] < ttl:
+        return _CREDIT_CACHE["data"]
+    opener = opener or urllib.request.urlopen
+
+    def get(path):
+        req = urllib.request.Request("https://openrouter.ai/api/v1/" + path,
+                                     headers={"Authorization": "Bearer " + key})
+        with opener(req, timeout=10) as response:
+            return (json.load(response) or {}).get("data") or {}
+
+    entries = []
+    try:
+        credits = get("credits")
+        total, used = float(credits.get("total_credits") or 0), float(credits.get("total_usage") or 0)
+        if total > 0:
+            entries.append({"label": "Credits", "used_percent": round(used / total * 100, 1),
+                            "balance_usd": round(total - used, 4), "total_usd": round(total, 4)})
+    except Exception as exc:
+        LOG.debug("openrouter credits unavailable: %s", type(exc).__name__)
+    try:
+        info = get("key")
+        limit = info.get("limit")
+        if isinstance(limit, (int, float)) and limit > 0:
+            entries.append({"label": "Key limit", "used_percent": round(float(info.get("usage") or 0) / limit * 100, 1),
+                            "balance_usd": info.get("limit_remaining"), "reset_at": info.get("limit_reset")})
+        free = info.get("free_model_daily_requests") or {}
+        if isinstance(free.get("limit"), (int, float)) and free["limit"] > 0:
+            entries.append({"label": "Free models (daily)", "used_percent": round(free.get("used", 0) / free["limit"] * 100, 1),
+                            "detail": "%s/%s" % (free.get("used", 0), free["limit"])})
+        entries.append({"label": "Key spend", "spend_usd": {
+            "day": info.get("usage_daily"), "week": info.get("usage_weekly"), "month": info.get("usage_monthly")}})
+    except Exception as exc:
+        LOG.debug("openrouter key info unavailable: %s", type(exc).__name__)
+    data = entries or None
+    _CREDIT_CACHE.update(ts=now, data=data)
+    return data

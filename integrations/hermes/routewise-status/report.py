@@ -101,9 +101,23 @@ def _limits_lines(limits):
         parts, observed = [], None
         for w in windows or []:
             pct = w.get("used_percent")
+            spend = w.get("spend_usd")
+            if isinstance(spend, dict):
+                bits = [f"{name} ${float(spend[key]):.2f}" for key, name in (("day", "bugün"), ("week", "hafta"), ("month", "ay"))
+                        if isinstance(spend.get(key), (int, float))]
+                if bits:
+                    parts.append("harcama " + ", ".join(bits))
+                continue
             if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+                text = f"{w.get('label', '?')} %{pct:.0f}"
+                if isinstance(w.get("balance_usd"), (int, float)):
+                    text += f" — ${float(w['balance_usd']):.2f} kaldı"
+                    if isinstance(w.get("total_usd"), (int, float)):
+                        text += f" / ${float(w['total_usd']):.2f}"
+                if w.get("detail"):
+                    text += f" ({w['detail']})"
                 reset = _when(w.get("reset_at"))
-                parts.append(f"{w.get('label', '?')} %{pct:.0f}" + (f" (sıfırlanma {reset})" if reset else ""))
+                parts.append(text + (f" (sıfırlanma {reset})" if reset else ""))
                 observed = w.get("observed_at") or observed
         line = f"• {provider}: " + (", ".join(parts) if parts else "bilinmiyor")
         if observed:

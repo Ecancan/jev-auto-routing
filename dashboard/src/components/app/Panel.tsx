@@ -13,7 +13,7 @@ interface PanelProps {
 /** One card style for every block: title row, optional actions, body. */
 export function Panel({ title, description, actions, children, className, bodyClassName }: PanelProps) {
   return (
-    <section className={cn('rounded-xl border bg-card', className)}>
+    <section className={cn('min-w-0 rounded-xl border bg-card', className)}>
       {title || actions ? (
         <header className="flex items-start justify-between gap-4 px-5 pt-5">
           <div className="min-w-0 space-y-1">

@@ -158,9 +158,9 @@ export function OverviewPage({ stats }: { stats: PollResult<StatsResponse> }) {
           ) : (
             <ol className="grid gap-3.5">
               {models.map((row, index) => (
-                <li key={`${row.provider}/${row.model}`} className="grid gap-1.5">
-                  <div className="flex items-baseline justify-between gap-3">
-                    <RoutePath provider={row.provider} model={row.model} className="min-w-0" />
+                <li key={`${row.provider}/${row.model}`} className="grid min-w-0 gap-1.5">
+                  <div className="flex min-w-0 items-baseline justify-between gap-3">
+                    <RoutePath provider={row.provider} model={row.model} className="min-w-0 flex-1" />
                     <span className="shrink-0 font-mono text-[12px] text-muted-foreground tabular">{formatNumber(row.calls)}</span>
                   </div>
                   <div className="h-1 overflow-hidden rounded-full bg-muted">

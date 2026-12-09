@@ -83,5 +83,31 @@
     },
     "shortlist_size": 5,
     "per_subscription": 2
+  },
+  "claude_worker": {
+    "enabled": false,
+    "workdir": "",
+    "workloads": [
+      "coding",
+      "agentic"
+    ],
+    "min_difficulty": "medium",
+    "permission_mode": "acceptEdits",
+    "allowed_tools": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Edit",
+      "Write",
+      "Bash(git:*)",
+      "Bash(python3:*)"
+    ],
+    "disallowed_tools": [
+      "Bash(sudo:*)",
+      "Bash(ssh:*)"
+    ],
+    "max_turns": 25,
+    "timeout_seconds": 540,
+    "model": ""
   }
 }

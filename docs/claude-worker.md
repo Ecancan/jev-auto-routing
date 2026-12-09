@@ -31,3 +31,25 @@ Limits: buffered reply (no streaming while Claude works), keep `timeout_seconds`
 below the harness HTTP timeout; the worker can touch anything the service user can,
 so keep the tool allow-list tight.
 Tests: `tests/test_claude_worker.py` (fake binary).
+
+## Full-permission mode (agent-services deployment)
+
+The central VM runs the worker with unrestricted tools:
+
+```json
+"claude_worker": {"enabled": true, "workdir": "/home/hermes/claude-workspace",
+  "workloads": ["coding", "agentic"], "min_difficulty": "medium",
+  "permission_mode": "bypassPermissions", "allowed_tools": [], "disallowed_tools": [],
+  "max_turns": 40, "timeout_seconds": 540}
+```
+
+Empty tool lists mean no `--allowedTools`/`--disallowedTools` flags. With
+`bypassPermissions` Claude can do anything the service user can (on that VM:
+passwordless sudo, router token, Recall DB). Only enable it on a dedicated host.
+The binary must be on the service PATH (e.g. `/usr/local/bin/claude` symlink);
+`binary_path()` also checks `~/.local/bin/claude`.
+
+Live verification (2026-12-09): coding/moderate prompts -> `provider=claude-code`;
+an unrelated simple prompt in the same conversation re-routed to another
+subscription; the next coding prompt resumed the same Claude session.
+Failover rows now carry `model_reason=failover_from_<provider>`.

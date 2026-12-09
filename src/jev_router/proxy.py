@@ -672,7 +672,8 @@ class Handler(BaseHTTPRequestHandler):
                                 provider, type(exc).__name__, code)
                     next_candidate = remaining[0]
                     decision = {**decision, "provider": next_candidate["provider"], "model": next_candidate["model"],
-                                "reason": "quota_exhausted_failover"}
+                                "reason": "quota_exhausted_failover",
+                                "model_reason": "failover_from_" + provider}
                     continue
                 LOG.warning("All subscription credentials exhausted/failed (%s: %s); degrading to budget route",
                             type(exc).__name__, code)

@@ -141,3 +141,19 @@ def test_subscription_payload_roundtrip(worker):
     assert payload["model"] == "auto" and payload["choices"][0]["message"]["content"].startswith("DONE")
     chunks = list(proxy.stream_chunks(payload))
     assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+
+
+def test_full_permission_mode_passes_no_tool_flags(worker):
+    cfg, calls = worker
+    cfg["claude_worker"].update(permission_mode="bypassPermissions", allowed_tools=[], disallowed_tools=[])
+    cw.complete({"messages": msgs(("user", "x"))}, "claude-code", "s7", cfg)
+    args = calls()[0]["args"]
+    assert args[args.index("--permission-mode") + 1] == "bypassPermissions"
+    assert "--allowedTools" not in args and "--disallowedTools" not in args
+
+
+def test_example_routes_keep_worker_disabled():
+    from jev_router import management, paths
+    cfg = json.loads(paths.routes_example().read_text())
+    assert cfg["claude_worker"]["enabled"] is False
+    management.validate(cfg)

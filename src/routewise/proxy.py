@@ -620,7 +620,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not management.local_request(self):
             return self.send_json(403, {"error": {"message": "loopback host required"}})
-        if self.path.startswith("/api/") and self.path != "/api/limits" and management.get(self):
+        if self.path.startswith("/api/") and management.get(self):
             return
         if self.path == "/dashboard":
             return self.serve_dashboard_index()

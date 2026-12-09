@@ -67,7 +67,6 @@ scripts/                 serve.sh, build_matrix, smoke tests
 tests/                   unit tests (python) + OpenCode plugin test (node)
 deploy/                  LaunchAgent plist template, systemd unit
 integrations/            Hermes provider plugin, OpenCode plugin
-legacy/                  retired native-hook experiments (not installed)
 docs/                    dashboard and operational notes
 var/                     machine state, git-ignored (created on first run)
 ```

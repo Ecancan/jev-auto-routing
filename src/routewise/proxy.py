@@ -279,6 +279,17 @@ def real_limits(ttl=120, providers=None):
                 if wins:
                     data[provider] = wins
                 continue
+            if provider == "claude-code":
+                wins = claude_worker.last_limits()
+                if wins:
+                    data[provider] = wins
+                continue
+            if provider == "openai-codex" and fetch_account_usage is None:
+                from . import codex_subscription
+                wins = codex_subscription.fetch_rate_limits()
+                if wins:
+                    data[provider] = wins
+                continue
             if fetch_account_usage is None:
                 continue
             snap = fetch_account_usage(provider, read_only=True)
@@ -632,6 +643,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/limits":
             cfg = self.get_config() or {}
             providers = tuple((cfg.get("pool") or {}).get("target_share", {}).keys() or ("openai-codex",))
+            if claude_worker.enabled(cfg) and "claude-code" not in providers:
+                providers += ("claude-code",)
             return self.send_json(200, real_limits(providers=providers))
         if self.path == "/api/integrations/status":
             return self.send_json(200, self.integrations_status())

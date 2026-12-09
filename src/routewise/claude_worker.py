@@ -230,7 +230,7 @@ def _run(body, model, sid, cfg):
 
     workdir = Path(wcfg["workdir"] or (paths.HOME / "claude-workspace")).expanduser()
     workdir.mkdir(parents=True, exist_ok=True)
-    cmd = [exe, "-p", "--output-format", "json", "--permission-mode", wcfg["permission_mode"],
+    cmd = [exe, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", wcfg["permission_mode"],
            "--max-turns", str(int(wcfg["max_turns"])), "--append-system-prompt", SYSTEM_NOTE]
     if wcfg["allowed_tools"]:
         cmd += ["--allowedTools", ",".join(wcfg["allowed_tools"])]
@@ -252,15 +252,16 @@ def _run(body, model, sid, cfg):
     except OSError:
         raise ClaudeWorkerError("claude worker could not start", 503) from None
 
-    raw = (proc.stdout or "").strip()
-    try:
-        data = json.loads(raw.splitlines()[-1]) if raw else {}
-    except ValueError:
-        data = {}
+    data, limits = _parse_stream(proc.stdout or "")
+    if limits:
+        _save_limits(limits)
     if proc.returncode != 0 or data.get("is_error") or not isinstance(data.get("result"), str):
-        # Never echo upstream text: only a coarse, classified status.
-        code = _classify(str(data.get("result", "")) + (proc.stderr or "") + raw) or 502
-        raise ClaudeWorkerError("claude worker failed (status %s)" % code, code)
+        # Never echo upstream text: only a coarse, classified status. Classify on the
+        # final result + stderr only (tool output in the stream must not decide it).
+        code = _classify(str(data.get("result", "")) + (proc.stderr or ""))
+        if code is None and limits and limits.get("status") == "rejected":
+            code = 429
+        raise ClaudeWorkerError("claude worker failed (status %s)" % (code or 502), code or 502)
 
     session = data.get("session_id") or resume
     result = data["result"][: int(wcfg["max_result_chars"])]
@@ -280,3 +281,70 @@ def _run(body, model, sid, cfg):
                          "finish_reason": "stop"}],
             "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
                       "total_tokens": prompt_tokens + completion_tokens}}
+
+
+# ------------------------------------------------------------ quota windows
+WINDOW_LABELS = {"five_hour": "Claude 5h", "seven_day": "Claude weekly",
+                 "seven_day_opus": "Claude weekly (Opus)", "seven_day_sonnet": "Claude weekly (Sonnet)"}
+
+
+def _parse_stream(text):
+    """Return (final result dict, latest rate-limit info) from ``stream-json`` output.
+
+    Claude Code reports the subscription's own windows in ``rate_limit_event``;
+    nothing here reads credentials. A single legacy ``json`` line also parses."""
+    result, limits = {}, None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict):
+            limits = event["rate_limit_info"]
+        elif event.get("type") == "result" or ("result" in event and "type" not in event):
+            result = event
+    return result, limits
+
+
+def _limits_file():
+    return paths.var_dir() / "claude_limits.json"
+
+
+def _save_limits(info):
+    windows = []
+    for key, win in (info.get("unifiedWindows") or {}).items():
+        if not isinstance(win, dict):
+            continue
+        util = win.get("utilization")
+        if isinstance(util, (int, float)) and not isinstance(util, bool):
+            windows.append({"label": WINDOW_LABELS.get(key, "Claude " + key.replace("_", " ")),
+                            "used_percent": round(float(util) * 100, 1),
+                            "reset_at": win.get("resetsAt"), "status": win.get("status")})
+    if not windows:
+        return
+    path = _limits_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"observed_at": int(time.time()), "status": info.get("status"),
+                                   "windows": windows}))
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def last_limits(max_age=7 * 86400):
+    """Windows observed on the most recent worker run (not a live query)."""
+    try:
+        data = json.loads(_limits_file().read_text())
+    except (OSError, ValueError):
+        return None
+    observed = data.get("observed_at") or 0
+    if time.time() - observed > max_age:
+        return None
+    return [{**w, "observed_at": observed} for w in data.get("windows", [])]

@@ -283,3 +283,34 @@ def fetch_catalog(fallback):
         if slug and ':' not in slug and not row.get('hidden'):
             models[slug] = {'description': row.get('description') or row.get('displayName') or ''}
     return models or {fallback: {'description': 'Configured fallback; live catalog unavailable'}}
+
+
+
+def fetch_rate_limits():
+    """Codex plan windows via the app-server's ``account/rateLimits/read``.
+
+    Read-only; fail-open (None). Credentials stay inside the codex CLI."""
+    try:
+        _ensure_codex_available()
+    except Exception:
+        return None
+    server = _Server()
+    try:
+        server.request('initialize', {'clientInfo': {'name': 'routewise', 'version': '0.3.0'},
+                                      'capabilities': {'experimentalApi': True}})
+        data = server.request('account/rateLimits/read', {})
+    except Exception:
+        return None
+    finally:
+        server.close()
+    limits = (data or {}).get('rateLimits') or {}
+    windows = []
+    for key in ('primary', 'secondary'):
+        win = limits.get(key)
+        if not isinstance(win, dict) or not isinstance(win.get('usedPercent'), (int, float)):
+            continue
+        mins = win.get('windowDurationMins') or 0
+        label = 'Codex 5h' if mins == 300 else 'Codex weekly' if mins == 10080 else 'Codex %dm' % mins
+        windows.append({'label': label, 'used_percent': float(win['usedPercent']),
+                        'reset_at': win.get('resetsAt')})
+    return windows or None

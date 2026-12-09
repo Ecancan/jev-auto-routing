@@ -1,4 +1,6 @@
 import type {
+  ActivityFilters,
+  ActivityResponse,
   ConfigPatch,
   ConfigUpdateResponse,
   DashboardUser,
@@ -72,6 +74,14 @@ export const api = {
   },
   removeUser(email: string): Promise<{ users: DashboardUser[] }> {
     return call('/api/users', { action: 'remove', email })
+  },
+  activity(filters: ActivityFilters = {}): Promise<ActivityResponse> {
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(filters)) {
+      if (value !== undefined && value !== null) query.set(key, String(value))
+    }
+    const qs = query.toString()
+    return call(`/api/activity${qs ? `?${qs}` : ''}`)
   },
   stats(): Promise<StatsResponse> {
     return call('/api/stats')

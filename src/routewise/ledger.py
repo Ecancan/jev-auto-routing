@@ -33,13 +33,17 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 """
 
 
+# Who sent the request (see clients.py). Added additively; old rows read as ''.
+CLIENT_COLUMNS = ('client_machine', 'client_os', 'client_harness', 'client_version', 'client_address')
+
+
 def connect():
     path = paths.ledger_file()
     db = sqlite3.connect(path, timeout=10)
     os.chmod(path, 0o600)
     db.executescript(SCHEMA)
     columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
-    for name in ('reason', 'model_reason', 'route', 'turn_id'):
+    for name in ('reason', 'model_reason', 'route', 'turn_id') + CLIENT_COLUMNS:
         if name not in columns:
             try:
                 db.execute('ALTER TABLE events ADD COLUMN ' + name + " TEXT DEFAULT ''")
@@ -51,7 +55,7 @@ def connect():
     return db
 
 
-def record(session, kind, provider, model, workload, status, reason='', model_reason='', route='', usage=None, cost_basis="unreported", turn_id=''):
+def record(session, kind, provider, model, workload, status, reason='', model_reason='', route='', usage=None, cost_basis="unreported", turn_id='', *, client=None):
     # Preserve original positional (..., status, usage, cost_basis) API.
     if isinstance(reason, dict) or reason is None:
         usage, cost_basis = reason, model_reason or cost_basis
@@ -65,12 +69,100 @@ def record(session, kind, provider, model, workload, status, reason='', model_re
     input_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
     output_tokens = usage.get("completion_tokens", usage.get("output_tokens"))
     turn_id = turn_id or ''
+    client = client or {}
+    client_values = tuple(str(client.get(c[len('client_'):], '') or '')[:64] for c in CLIENT_COLUMNS)
     with closing(connect()) as db, db:
         db.execute("""INSERT INTO events (ts, session, kind, provider, model, workload, status, reason, model_reason, route,
-                       input_tokens, output_tokens, cost_usd, cost_basis, turn_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       input_tokens, output_tokens, cost_usd, cost_basis, turn_id,
+                       client_machine, client_os, client_harness, client_version, client_address)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                    (int(time.time()), session[:200], kind, provider, model, workload, status, reason[:200], model_reason[:200], route[:200],
-                    input_tokens, output_tokens, cost, cost_basis, turn_id[:200]))
+                    input_tokens, output_tokens, cost, cost_basis, turn_id[:200]) + client_values)
+
+
+SUBSCRIPTION_PROVIDERS = ('openai-codex', 'anthropic', 'opencode-console', 'opencode-go', 'claude-code')
+EVENT_FIELDS = """id, ts, session, kind, provider, model, workload, status, reason, model_reason, route,
+                  input_tokens, output_tokens, cost_usd, cost_basis,
+                  client_machine, client_os, client_harness, client_version, client_address"""
+
+
+def _event(row):
+    out = dict(row)
+    out['access_mode'] = ('subscription' if out['provider'] in SUBSCRIPTION_PROVIDERS
+                          else 'api' if out['provider'] == 'openrouter' else 'unknown')
+    for name in CLIENT_COLUMNS:
+        out[name] = out.get(name) or ''
+    return out
+
+
+ACTIVITY_FILTERS = {'machine': 'client_machine', 'harness': 'client_harness', 'provider': 'provider',
+                    'model': 'model', 'kind': 'kind'}
+
+
+def activity(filters=None, limit=200, before_id=None, days=30):
+    """Filtered event list plus facet counts for the Activity view (metadata only).
+
+    ``filters`` maps machine/harness/provider/model/kind/status to an exact
+    value; '' for machine or harness means "not recorded" (rows from before
+    client tracking or from unidentified callers)."""
+    filters = filters or {}
+    limit = max(1, min(int(limit), 500))
+    since = int(time.time()) - max(1, min(int(days), 365)) * 86400
+    where, args = ['ts>=?'], [since]
+    for key, column in ACTIVITY_FILTERS.items():
+        if key in filters:
+            where.append('COALESCE(%s, \'\')=?' % column)
+            args.append(str(filters[key])[:200])
+    status = filters.get('status')
+    if status == 'complete':
+        where.append("status='complete'")
+    elif status == 'error':
+        where.append("status!='complete'")
+    clause = ' AND '.join(where)
+    with closing(connect()) as db, db:
+        db.row_factory = sqlite3.Row
+        page_where = clause + (' AND id<?' if before_id else '')
+        page_args = args + ([int(before_id)] if before_id else [])
+        rows = db.execute("SELECT " + EVENT_FIELDS + " FROM events WHERE " + page_where + " ORDER BY id DESC LIMIT ?",
+                          page_args + [limit + 1]).fetchall()
+        total = db.execute("SELECT COUNT(*) FROM events WHERE " + clause, args).fetchone()[0]
+        # Facets ignore their own filter so every option stays reachable.
+        facets = {}
+        for key, column in (('machine', 'client_machine'), ('harness', 'client_harness'), ('provider', 'provider')):
+            f_where, f_args = ['ts>=?'], [since]
+            for other, other_column in ACTIVITY_FILTERS.items():
+                if other != key and other in filters:
+                    f_where.append('COALESCE(%s, \'\')=?' % other_column)
+                    f_args.append(str(filters[other])[:200])
+            facets[key] = [{'value': r[0] or '', 'count': r[1]} for r in db.execute(
+                "SELECT COALESCE(%s, ''), COUNT(*) FROM events WHERE %s GROUP BY 1 ORDER BY 2 DESC LIMIT 50"
+                % (column, ' AND '.join(f_where)), f_args)]
+        # The client summary ignores the machine/harness filter so the other clients stay selectable.
+        c_where, c_args = ['ts>=?', "kind='inference'"], [since]  # type: list[str], list[object]
+        for key in ('provider', 'model'):
+            if key in filters:
+                c_where.append('%s=?' % ACTIVITY_FILTERS[key])
+                c_args.append(str(filters[key])[:200])
+        if status == 'complete':
+            c_where.append("status='complete'")
+        elif status == 'error':
+            c_where.append("status!='complete'")
+        clients = db.execute("""SELECT COALESCE(client_machine,''), COALESCE(client_os,''), COALESCE(client_harness,''),
+                                MAX(COALESCE(client_version,'')), provider, model,
+                                COUNT(*), SUM(status='complete'), COALESCE(SUM(input_tokens),0) + COALESCE(SUM(output_tokens),0),
+                                COALESCE(SUM(cost_usd),0), MAX(ts)
+                                FROM events WHERE """ + ' AND '.join(c_where) + """
+                                GROUP BY 1, 3, 5, 6 ORDER BY 7 DESC LIMIT 200""", c_args).fetchall()
+    more = len(rows) > limit
+    rows = rows[:limit]
+    return {
+        'days': int(days), 'total': total, 'events': [_event(r) for r in rows],
+        'next_before_id': rows[-1]['id'] if more and rows else None,
+        'facets': facets,
+        'clients': [{'machine': c[0], 'os': c[1], 'harness': c[2], 'version': c[3], 'provider': c[4], 'model': c[5],
+                     'calls': c[6], 'ok': c[7] or 0, 'tokens': c[8], 'cost_usd': round(c[9], 6), 'last_ts': c[10]}
+                    for c in clients],
+    }
 
 
 def usage_rows(since_ts):
@@ -100,12 +192,8 @@ def snapshot():
                              FROM events WHERE ts>=? GROUP BY day ORDER BY day""",
                            (int(time.time()) - 30*86400,)).fetchall()
         success = db.execute("SELECT ts,provider,model FROM events WHERE kind='inference' AND status='complete' ORDER BY id DESC LIMIT 1").fetchone()
-        recent = db.execute("""SELECT ts, session, kind, provider, model, workload, status,
-                              reason, model_reason, route, input_tokens, output_tokens, cost_usd, cost_basis
-                              FROM events ORDER BY id DESC LIMIT 100""").fetchall()
-    recent = [dict(row) for row in recent]
-    for row in recent:
-        row['access_mode'] = 'subscription' if row['provider'] in ('openai-codex', 'anthropic', 'opencode-console', 'opencode-go', 'claude-code') else 'api' if row['provider'] == 'openrouter' else 'unknown'
+        recent = db.execute("SELECT " + EVENT_FIELDS + " FROM events ORDER BY id DESC LIMIT 100").fetchall()
+    recent = [_event(row) for row in recent]
     return {"latest_success": dict(success) if success else None, "totals": dict(rows), "models": [dict(row) for row in models],
             "daily": [dict(row) for row in daily], "recent": recent}
 

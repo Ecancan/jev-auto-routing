@@ -68,6 +68,12 @@ def seed_ledger(ledger, paths):
         ("openrouter", "deepseek/deepseek-v3.2", "budget"),
         ("anthropic", "claude-sonnet-5-5", "subscription"),
     ]
+    # Fabricated machines/harnesses: (machine, os, harness, version, address).
+    clients = [
+        ("studio-mac", "macOS", "hermes", "0.23.1", "100.64.0.10"),
+        ("studio-mac", "macOS", "opencode", "2.4.2", "100.64.0.10"),
+        ("build-box", "linux", "hermes", "0.23.0", "100.64.0.11"),
+    ]
     rows = []
     for day_offset in range(14):
         day_ts = now - day_offset * 86400
@@ -78,16 +84,19 @@ def seed_ledger(ledger, paths):
             input_tokens = random.Random(ts).randint(200, 4000)
             output_tokens = random.Random(ts + 1).randint(100, 1500)
             cost = round(random.Random(ts + 2).uniform(0.001, 0.08), 5) if provider == "openrouter" else None
+            client = random.Random(ts + 3).choice(clients)
             rows.append((ts, f"e2e-{day_offset}-{i}", "inference", provider, model, "general", "complete",
                          "jev", "catalog_choice", route, input_tokens, output_tokens, cost,
-                         "reported" if cost is not None else "unreported"))
+                         "reported" if cost is not None else "unreported") + client)
             rows.append((ts - 5, f"e2e-{day_offset}-{i}", "decision", "openrouter", "typesafe/jev-1.13",
-                         "routing", "complete", "same_task", "", route, 120, 40, 0.0004, "reported"))
+                         "routing", "complete", "same_task", "", route, 120, 40, 0.0004, "reported") + client)
+    rows.sort(key=lambda row: row[0])  # ids follow time, like a real ledger
     with closing(ledger.connect()) as db, db:
         db.executemany(
             """INSERT INTO events (ts, session, kind, provider, model, workload, status, reason, model_reason,
-                                     route, input_tokens, output_tokens, cost_usd, cost_basis)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
+                                     route, input_tokens, output_tokens, cost_usd, cost_basis,
+                                     client_machine, client_os, client_harness, client_version, client_address)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
 
 
 def seed_evolution_outcomes(evolution_store):

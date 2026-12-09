@@ -453,7 +453,7 @@ def _drop_sessions(email, keep=None):
 
 # Read-only usage metadata (no prompts, no secrets) may be viewed without signing in; every
 # management read/write stays authenticated. The loopback Host/Origin check still applies.
-PUBLIC_READS = frozenset({'/api/stats'})
+PUBLIC_READS = frozenset({'/api/stats', '/api/activity'})
 # Reachable without a session so the sign-in screen can work.
 UNAUTHENTICATED_POSTS = frozenset({'/api/session', '/api/logout'})
 

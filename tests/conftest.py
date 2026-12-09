@@ -17,4 +17,5 @@ if str(SRC) not in sys.path:
 _SANDBOX = tempfile.mkdtemp(prefix="jev-router-tests-")
 os.environ.setdefault("HERMES_HOME", _SANDBOX)
 os.environ.setdefault("XDG_CONFIG_HOME", str(Path(_SANDBOX) / "config"))
+os.environ.setdefault("JEV_GO_CONSOLE", "0")  # never shell out to a real Console sign-in
 os.environ.setdefault("JEV_ROUTER_VAR_DIR", str(Path(_SANDBOX) / "var"))

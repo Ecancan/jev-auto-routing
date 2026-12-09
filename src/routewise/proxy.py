@@ -675,12 +675,14 @@ class Handler(BaseHTTPRequestHandler):
                 "fallback_free_only": bool(cfg.get("fallback_free_only")),
                 **matrix_refresh.matrix_status(self.cfg),
             })
-        if self.path == "/api/limits":
+        if self.path.startswith("/api/limits"):
             cfg = self.get_config() or {}
             providers = tuple((cfg.get("pool") or {}).get("target_share", {}).keys() or ("openai-codex",))
             if claude_worker.enabled(cfg) and "claude-code" not in providers:
                 providers += ("claude-code",)
-            data = dict(real_limits(providers=providers))
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            ttl = 0 if query.get("refresh") else 120
+            data = dict(real_limits(providers=providers, ttl=ttl))
             credits = catalog.openrouter_limits(self.key)
             if credits:
                 data["openrouter"] = credits

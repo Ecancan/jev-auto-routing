@@ -12,6 +12,9 @@ from pathlib import Path
 import hashlib
 import urllib.error
 import urllib.request
+import shutil
+import subprocess
+import time
 
 USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
 COMPLETIONS_URL = "https://opencode.ai/inference/go/openai/v1/chat/completions"
@@ -62,9 +65,24 @@ def complete(body: dict, model: str) -> dict:
     the documented API has no per-request switch to prevent a quota race from
     spending credit if the account has enabled Extra Usage.
     """
-    key = read_go_key()
-    if not key:
+    creds = go_credentials()
+    if not creds:
         raise GoSubscriptionError("No provider-scoped OpenCode Go credential")
+    last = None
+    for label, key in creds:
+        try:
+            return _complete_with(body, model, key)
+        except GoSubscriptionError as exc:
+            # 401/403: this credential cannot call models (e.g. a usage-only key);
+            # try the next one (OpenCode Console sign-in) and skip it for a while.
+            if exc.status_code not in (401, 403):
+                raise
+            _BAD[label] = time.time()
+            last = exc
+    raise last
+
+
+def _complete_with(body, model, key):
     usage = _request(USAGE_URL, key).get("usage", {})
     for name in ("rolling", "weekly", "monthly"):
         meter = usage.get(name, {}) if isinstance(usage, dict) else {}
@@ -79,7 +97,9 @@ def complete(body: dict, model: str) -> dict:
     payload = dict(body, model=model, stream=False)
     payload.pop("stream_options", None)
     result = _request(COMPLETIONS_URL, key, payload)
-    if result.get("opencode", {}).get("billing_source") in ("balance", "byok") or result.get("cost", 0):
+    nested = result["usage"].get("opencode") if isinstance(result.get("usage"), dict) else None
+    sources = {(result.get("opencode") or {}).get("billing_source"), (nested or {}).get("billing_source")}
+    if sources & {"balance", "byok"} or result.get("cost", 0):
         raise GoSubscriptionError("Go response reported non-subscription billing; disable Extra Usage")
     if not isinstance(result.get("choices"), list) or not result["choices"]:
         raise GoSubscriptionError("Invalid OpenAI Go completion")
@@ -107,3 +127,61 @@ def read_go_key():
         if isinstance(key, str) and key.strip():
             return key.strip()
     return None
+
+
+_BAD = {}                 # credential label -> time it was refused (401/403)
+BAD_TTL = 3600
+_CONSOLE = {"token": None, "expires": 0.0}
+
+
+def _console_cli():
+    explicit = os.environ.get("OPENCODE_CONSOLE_CLI", "").strip()
+    if explicit:
+        return explicit if os.access(explicit, os.X_OK) else None
+    found = shutil.which("opencode-console")
+    if found:
+        return found
+    local = paths.HOME / ".local" / "share" / "opencode-console" / "cli" / "opencode-console"
+    return str(local) if os.access(local, os.X_OK) else None
+
+
+def console_token():
+    """Access token from an OpenCode Console sign-in (`opencode-console login`).
+
+    On the Go endpoint it bills the workspace's Go plan (response
+    usage.opencode.billing_source == "go"); balance/byok billing is still
+    rejected by complete(). Set JEV_GO_CONSOLE=0 to disable."""
+    if os.environ.get("JEV_GO_CONSOLE", "1") == "0":
+        return None
+    if _CONSOLE["token"] and time.time() < _CONSOLE["expires"]:
+        return _CONSOLE["token"]
+    cli = _console_cli()
+    if not cli:
+        return None
+    try:
+        out = subprocess.run([cli, "token", "--json", "--harness", "jev-router/0.3.0"],
+                             capture_output=True, text=True, timeout=30)
+        text = out.stdout.strip()
+        data = json.loads(text.splitlines()[-1]) if out.returncode == 0 and text else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    token = data.get("access_token") if isinstance(data, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        return None
+    ttl = data.get("expires_in") if isinstance(data.get("expires_in"), (int, float)) else 600
+    _CONSOLE.update(token=token.strip(), expires=time.time() + max(60, min(ttl - 300, 3600)))
+    return _CONSOLE["token"]
+
+
+def go_credentials():
+    """Ordered (label, secret) list: explicit Go API key, then Console sign-in.
+    Credentials refused with 401/403 recently are skipped (unless nothing else is left)."""
+    found = []
+    key = read_go_key()
+    if key:
+        found.append(("api_key", key))
+    token = console_token()
+    if token:
+        found.append(("console", token))
+    fresh = [c for c in found if time.time() - _BAD.get(c[0], 0) > BAD_TTL]
+    return fresh or found

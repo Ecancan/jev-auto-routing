@@ -57,10 +57,15 @@ def test_window_and_models_and_limits_args():
     assert "son 7g" in report.build("7d", opener=op)
     assert op.seen[0][0].endswith("hours=168&by=provider")
     op = Opener({"/api/usage": {**USAGE, "by": "model"}, "/api/limits": LIMITS})
-    report.build("modeller", opener=op)
+    assert "· models" in report.build("models", opener=op)
     assert op.seen[0][0].endswith("by=model") and len(op.seen) == 1
+    op = Opener({"/api/usage": {**USAGE, "by": "model"}, "/api/limits": LIMITS})
+    report.build("modeller", opener=op)                       # legacy spelling still works
+    assert op.seen[0][0].endswith("by=model")
     op = Opener({"/api/limits": LIMITS})
-    assert "kota pencereleri" in report.build("limitler", opener=op)
+    assert "kota pencereleri" in report.build("limits", opener=op)
+    assert "kota pencereleri" in report.build("limitler", opener=Opener({"/api/limits": LIMITS}))
+    assert "models" in report.build("help") and "modeller" not in report.build("help")
 
 
 def test_token_from_env_file_and_missing_config(monkeypatch, tmp_path):

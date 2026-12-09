@@ -69,7 +69,7 @@ def validate(cfg):
     model_re = r'[A-Za-z0-9][A-Za-z0-9._:/+\-]{0,199}'
     if not isinstance(cfg.get('decision_model'), str) or not re.fullmatch(model_re, cfg['decision_model']):
         raise ValueError('invalid decision model')
-    routed_providers = ('openrouter', 'openai-codex', 'anthropic', 'opencode-console', 'opencode-go')
+    routed_providers = ('openrouter', 'openai-codex', 'anthropic', 'opencode-console', 'opencode-go', 'claude-code')
     for name, route in cfg['routes'].items():
         candidates = route if isinstance(route, list) else [route]
         if name == 'subscription' and not candidates:

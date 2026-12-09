@@ -105,6 +105,6 @@ def snapshot():
                               FROM events ORDER BY id DESC LIMIT 100""").fetchall()
     recent = [dict(row) for row in recent]
     for row in recent:
-        row['access_mode'] = 'subscription' if row['provider'] in ('openai-codex', 'anthropic', 'opencode-console', 'opencode-go') else 'api' if row['provider'] == 'openrouter' else 'unknown'
+        row['access_mode'] = 'subscription' if row['provider'] in ('openai-codex', 'anthropic', 'opencode-console', 'opencode-go', 'claude-code') else 'api' if row['provider'] == 'openrouter' else 'unknown'
     return {"latest_success": dict(success) if success else None, "totals": dict(rows), "models": [dict(row) for row in models],
             "daily": [dict(row) for row in daily], "recent": recent}

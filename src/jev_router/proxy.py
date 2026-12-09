@@ -22,7 +22,7 @@ import uuid
 
 import sqlite3
 
-from . import auth_health, catalog, ledger, management, matrix_refresh, paths, pool, router
+from . import auth_health, catalog, claude_worker, ledger, management, matrix_refresh, paths, pool, router
 
 LOG = logging.getLogger("jev.proxy")
 MAX_REQUEST = 16 * 1024 * 1024
@@ -350,6 +350,7 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, tur
             state[sid]["route"] = "subscription"
     if cfg.get("fallback_free_only", False) and decision.get("route") == "budget":
         decision = free_fallback(body, decision, cfg, key, usage_sink=sink_with_capture)
+    decision = delegate_to_claude_worker(decision, cfg)
     # One ledger entry per real decision API response, including model selection.
     for usage in captured_usage:
         record_event(sid, "decision", "openrouter", cfg["decision_model"], "routing", "complete",
@@ -387,6 +388,26 @@ def free_fallback(body, decision, cfg, key, usage_sink=None):
     return {**decision, "route": "budget", "provider": "openrouter", "model": picked,
             "free_only": True, "free_remaining": [m["id"] for m in candidates if m["id"] != picked],
             "reason": "free_fallback", "model_reason": reason}
+
+
+def delegate_to_claude_worker(decision, cfg):
+    """Hand a prompt to the Claude Code worker when policy asks for it, keeping
+    the original choice (and the rest of the pool) as the failover chain so a
+    worker failure or a later Jev re-decision moves to another provider."""
+    if not claude_worker.wants(cfg, decision):
+        return decision
+    chain = list(decision.get("alternatives") or [])
+    if not chain:
+        subs = cfg["routes"]["subscription"]
+        chain = list(subs if isinstance(subs, list) else [subs])
+    if decision.get("route") == "subscription" and not any(
+            c.get("provider") == decision["provider"] and c.get("model") == decision["model"] for c in chain):
+        chain.insert(0, {"provider": decision["provider"], "model": decision["model"]})
+    wcfg = claude_worker.config(cfg)
+    return {**decision, "route": "subscription", "provider": claude_worker.PROVIDER,
+            "model": wcfg["model"] or "claude-code",
+            "reason": decision.get("reason", ""), "model_reason": "claude_worker_delegate",
+            "alternatives": chain}
 
 
 def codex_completion(body, model):
@@ -623,7 +644,9 @@ class Handler(BaseHTTPRequestHandler):
         while True:
             provider, model = decision["provider"], decision["model"]
             try:
-                if provider == "openai-codex":
+                if provider == claude_worker.PROVIDER:
+                    completion = claude_worker.complete(body, model, sid, self.cfg)
+                elif provider == "openai-codex":
                     completion = codex_completion(body, model)
                 else:
                     completion = subscription_completion(provider, model, body)

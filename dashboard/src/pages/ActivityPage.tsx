@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from 'react'
-import { Laptop, Search, Server, X } from 'lucide-react'
+import { ChevronDown, Laptop, Search, Server, X } from 'lucide-react'
 import { api } from '@/api/client'
 import type { ActivityFilters, ActivityResponse, ClientModelRow, RecentEvent } from '@/api/types'
 import { Button } from '@/components/ui/button'
@@ -226,6 +226,7 @@ function ClientsPanel({
   selected: { machine?: string; harness?: string }
   onSelect: (machine: string, harness: string) => void
 }) {
+  const [expanded, setExpanded] = useState(false)
   const groups = useMemo(() => {
     const map = new Map<string, ClientGroup>()
     for (const row of rows) {
@@ -241,66 +242,113 @@ function ClientsPanel({
     return Array.from(map.values()).sort((a, b) => b.calls - a.calls)
   }, [rows])
   const top = Math.max(1, ...groups.map((g) => g.calls))
+  const totalGroups = groups.length
+  const totalCalls = groups.reduce((sum: number, g: ClientGroup) => sum + g.calls, 0)
+
+  const selectedClient = selected.machine && selected.harness
+    ? groups.find((g: ClientGroup) => g.machine === selected.machine && g.harness === selected.harness)
+    : null
 
   return (
-    <Panel title="Clients" description="Model calls per machine and harness in this period. Select one to filter the log" bodyClassName="p-0 pt-4">
-      {loading ? (
-        <Empty>Loading</Empty>
-      ) : groups.length === 0 ? (
-        <Empty>No model calls in this period</Empty>
-      ) : (
-        <ul className="divide-y border-t">
-          {groups.map((g) => {
-            const isSelected = selected.machine === g.machine && selected.harness === g.harness
-            return (
-              <li key={`${g.machine}/${g.harness}`}>
-                <button
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => onSelect(g.machine, g.harness)}
-                  className={cn(
-                    'grid w-full grid-cols-1 gap-3 px-5 py-3 text-left transition-colors hover:bg-muted/40 focus-visible:bg-muted/40 focus-visible:outline-none md:grid-cols-[minmax(220px,1fr)_minmax(0,2fr)_140px]',
-                    isSelected && 'bg-muted/60 shadow-[inset_2px_0_0_var(--signal)]',
-                  )}
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <ClientIcon os={g.os} />
-                      <span className="truncate">{machineLabel(g.machine)}</span>
-                    </div>
-                    <p className="mt-1 pl-6 text-[13px] text-muted-foreground">
-                      {harnessLabel(g.harness)}
-                      {g.version ? <span className="font-mono text-[12px]"> {g.version}</span> : null}
-                      {g.os ? ` · ${g.os}` : ''}
-                    </p>
-                  </div>
-                  <div className="flex min-w-0 flex-wrap content-center gap-x-4 gap-y-1">
-                    {g.models.slice(0, 4).map((m) => (
-                      <span key={`${m.provider}/${m.model}`} className="inline-flex min-w-0 max-w-full items-baseline gap-1.5">
-                        <RoutePath provider={m.provider} model={m.model} className="min-w-0" />
-                        <span className="shrink-0 font-mono text-[12px] text-muted-foreground tabular">{formatNumber(m.calls)}</span>
-                      </span>
-                    ))}
-                    {g.models.length > 4 ? <span className="text-[12px] text-muted-foreground">+{g.models.length - 4} more</span> : null}
-                  </div>
-                  <div className="grid content-center gap-1.5 md:text-right">
-                    <span className="font-mono text-[13px] tabular">
-                      {formatNumber(g.calls)} <span className="text-muted-foreground">calls</span>
-                    </span>
-                    <div className="h-1 overflow-hidden rounded-full bg-muted">
-                      <div className={cn('h-full rounded-full', isSelected ? 'bg-signal' : 'bg-chart-2')} style={{ width: `${Math.max(3, (g.calls / top) * 100)}%` }} />
-                    </div>
-                    <span className="text-[12px] text-muted-foreground">
-                      {formatCompact(g.tokens)} tok · {formatRelative(g.last)}
-                    </span>
-                  </div>
-                </button>
-              </li>
-            )
-          })}
-        </ul>
+    <div className="rounded-lg border bg-card">
+      <div className="flex items-center justify-between px-5 py-3">
+        <button
+          type="button"
+          onClick={() => setExpanded(!expanded)}
+          className="flex items-center gap-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          aria-expanded={expanded}
+        >
+          <ChevronDown
+            className={`size-4 transition-transform ${expanded ? '' : '-rotate-90'}`}
+            strokeWidth={1.5}
+          />
+          <span className="font-medium">Clients</span>
+          <span className="text-sm text-muted-foreground">
+            {plural(totalGroups, 'client')} · {formatNumber(totalCalls)} calls
+          </span>
+        </button>
+        {selectedClient && (
+          <span className="inline-flex items-center gap-1 rounded-full bg-signal/20 px-2 py-0.5 text-xs text-signal">
+            {machineLabel(selectedClient.machine)} · {harnessLabel(selectedClient.harness)}
+            <button
+              type="button"
+              onClick={(e: { stopPropagation: () => void }) => {
+                e.stopPropagation()
+                onSelect(selectedClient.machine, selectedClient.harness)
+              }}
+              className="ml-1 hover:text-signal/80"
+              aria-label="Clear selection"
+            >
+              <X className="size-3" />
+            </button>
+          </span>
+        )}
+      </div>
+      {expanded && (
+        <div className="border-t">
+          {loading ? (
+            <div className="p-6">
+              <Empty>Loading</Empty>
+            </div>
+          ) : groups.length === 0 ? (
+            <div className="p-6">
+              <Empty>No model calls in this period</Empty>
+            </div>
+          ) : (
+            <ul className="divide-y">
+              {groups.map((g) => {
+                const isSelected = selected.machine === g.machine && selected.harness === g.harness
+                return (
+                  <li key={`${g.machine}/${g.harness}`}>
+                    <button
+                      type="button"
+                      aria-pressed={isSelected}
+                      onClick={() => onSelect(g.machine, g.harness)}
+                      className={cn(
+                        'grid w-full grid-cols-1 gap-3 px-5 py-3 text-left transition-colors hover:bg-muted/40 focus-visible:bg-muted/40 focus-visible:outline-none md:grid-cols-[minmax(220px,1fr)_minmax(0,2fr)_140px]',
+                        isSelected && 'bg-muted/60 shadow-[inset_2px_0_0_var(--signal)]',
+                      )}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <ClientIcon os={g.os} />
+                          <span className="truncate">{machineLabel(g.machine)}</span>
+                        </div>
+                        <p className="mt-1 pl-6 text-[13px] text-muted-foreground">
+                          {harnessLabel(g.harness)}
+                          {g.version ? <span className="font-mono text-[12px]"> {g.version}</span> : null}
+                          {g.os ? ` · ${g.os}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex min-w-0 flex-wrap content-center gap-x-4 gap-y-1">
+                        {g.models.slice(0, 4).map((m) => (
+                          <span key={`${m.provider}/${m.model}`} className="inline-flex min-w-0 max-w-full items-baseline gap-1.5">
+                            <RoutePath provider={m.provider} model={m.model} className="min-w-0" />
+                            <span className="shrink-0 font-mono text-[12px] text-muted-foreground tabular">{formatNumber(m.calls)}</span>
+                          </span>
+                        ))}
+                        {g.models.length > 4 ? <span className="text-[12px] text-muted-foreground">+{g.models.length - 4} more</span> : null}
+                      </div>
+                      <div className="grid content-center gap-1.5 md:text-right">
+                        <span className="font-mono text-[13px] tabular">
+                          {formatNumber(g.calls)} <span className="text-muted-foreground">calls</span>
+                        </span>
+                        <div className="h-1 overflow-hidden rounded-full bg-muted">
+                          <div className={cn('h-full rounded-full', isSelected ? 'bg-signal' : 'bg-chart-2')} style={{ width: `${Math.max(3, (g.calls / top) * 100)}%` }} />
+                        </div>
+                        <span className="text-[12px] text-muted-foreground">
+                          {formatCompact(g.tokens)} tok · {formatRelative(g.last)}
+                        </span>
+                      </div>
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </div>
       )}
-    </Panel>
+    </div>
   )
 }
 

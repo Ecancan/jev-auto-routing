@@ -2,7 +2,7 @@ import io
 import json
 import unittest
 
-from jev_router import router
+from routewise import router
 
 CFG = router.read_config()
 
@@ -64,7 +64,7 @@ class RouterTests(unittest.TestCase):
             {'provider': 'anthropic', 'model': 'claude-sonnet-5', 'credential': 'anthropic'},
         ]}}
         health = {'openai-codex': {'ok': False, 'retry_after': None}}
-        from jev_router.auth_health import is_available as real_is_available
+        from routewise.auth_health import is_available as real_is_available
         candidate, healthy = router.pick_subscription(cfg, health=health, is_available=real_is_available)
         self.assertTrue(healthy)
         self.assertEqual(candidate['provider'], 'anthropic')
@@ -74,7 +74,7 @@ class RouterTests(unittest.TestCase):
             {'provider': 'anthropic', 'model': 'claude-sonnet-5', 'credential': 'anthropic'},
             {'provider': 'openai-codex', 'model': 'gpt-5-codex', 'credential': 'openai-codex'},
         ]}}
-        from jev_router.auth_health import is_available as real_is_available
+        from routewise.auth_health import is_available as real_is_available
         health = {
             'anthropic': {'ok': False, 'retry_after': None},
             'openai-codex': {'ok': False, 'retry_after': None},
@@ -87,7 +87,7 @@ class RouterTests(unittest.TestCase):
         cfg = {**CFG, 'routes': {**CFG['routes'], 'subscription': [
             {'provider': 'openai-codex', 'model': 'gpt-5-codex', 'credential': 'openai-codex'},
         ]}}
-        from jev_router.auth_health import is_available as real_is_available
+        from routewise.auth_health import is_available as real_is_available
         state = {}
         result = router.resolve(
             'Write a regression test', 's2', cfg, state, 'secret',

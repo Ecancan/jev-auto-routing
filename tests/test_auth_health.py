@@ -2,7 +2,7 @@
 import time
 import unittest
 
-from jev_router import auth_health
+from routewise import auth_health
 
 
 SAMPLE = """anthropic (1 credentials):

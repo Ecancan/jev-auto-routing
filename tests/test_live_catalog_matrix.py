@@ -20,7 +20,7 @@ def test_reject_non_free_or_non_text_or_router(row):
     assert not bm.is_free_text_model(row)
 
 def test_build_separates_free_from_go_quota(monkeypatch, tmp_path):
-    from jev_router import catalog, proxy
+    from routewise import catalog, proxy
     monkeypatch.setattr(proxy, 'openrouter_key', lambda: 'fixture')
     monkeypatch.setattr(bm, 'OUT_JSON', tmp_path / 'matrix.json')
     monkeypatch.setattr(bm, 'OUT_MD', tmp_path / 'matrix.md')
@@ -35,7 +35,7 @@ def test_build_separates_free_from_go_quota(monkeypatch, tmp_path):
 
 
 def test_codex_matrix_uses_actual_cli_catalog_not_stale_ids(monkeypatch):
-    from jev_router import codex_subscription
+    from routewise import codex_subscription
     monkeypatch.setattr(codex_subscription, 'fetch_catalog', lambda fallback: {'gpt-6-astra': {}, 'new-live': {}})
     subscriptions = {'openai-codex': {'stale': ['old-score'], 'gpt-6-astra': ['known-score']}}
     bm.refresh_codex_models(subscriptions)

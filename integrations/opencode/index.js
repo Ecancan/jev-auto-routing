@@ -4,12 +4,12 @@ import { Plugin } from "@opencode/plugin"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 
-// Repo checkout: <root>/src/jev_router; installed: whatever is on sys.path.
+// Repo checkout: <root>/src/routewise; installed: whatever is on sys.path.
 const routerDir = fileURLToPath(new URL("../../src", import.meta.url))
 
 function classify(sessionID, text) {
   return new Promise((resolve, reject) => {
-    const child = spawn("python3", ["-m", "jev_router", "route", "--prompt-file", "-", "--session", sessionID, "--harness", "opencode"], {
+    const child = spawn("python3", ["-m", "routewise", "route", "--prompt-file", "-", "--session", sessionID, "--harness", "opencode"], {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, PYTHONPATH: [routerDir, process.env.PYTHONPATH].filter(Boolean).join(":") },
     })
@@ -28,7 +28,7 @@ function classify(sessionID, text) {
 }
 
 export default Plugin.define({
-  id: "jev-router",
+  id: "routewise",
   async setup(ctx) {
     const hook = await ctx.session.hook("prompt", async (event) => {
       // Prompt admission precedes model resolution. switchModel only affects subsequent
@@ -42,7 +42,7 @@ export default Plugin.define({
           : decision.model
         if (!id) return // No guessed OpenCode subscription model.
         await ctx.session.switchModel({ sessionID: event.sessionID, model: { providerID, id } })
-        console.info(`[jev-router] routed ${decision.route} to ${providerID}/${id}`)
+        console.info(`[routewise] routed ${decision.route} to ${providerID}/${id}`)
         // Optional agent-guided delegation: the harness owns planning and the
         // subagent tool. This does not create children by itself.
         if (ctx.options.enableDelegationHints === true && decision.execution_hint !== "direct") {
@@ -54,7 +54,7 @@ export default Plugin.define({
         event.metadata = { ...event.metadata, jevRouter: { route: decision.route, executionHint: decision.execution_hint } }
       } catch (error) {
         // Fail open: leave the previously selected model and OAuth credentials intact.
-        console.warn(`[jev-router] ${String(error)}`)
+        console.warn(`[routewise] ${String(error)}`)
       }
     })
     return () => hook.dispose()

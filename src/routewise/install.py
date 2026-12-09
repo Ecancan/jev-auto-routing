@@ -1,4 +1,4 @@
-"""Install Jev Auto into Hermes, OpenCode, or both without changing defaults."""
+"""Install Routewise into Hermes, OpenCode, or both without changing defaults."""
 import argparse
 import json
 import os
@@ -14,29 +14,29 @@ PORT = 8766
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="jev-router install")
+    parser = argparse.ArgumentParser(prog="routewise install")
     parser.add_argument("--hermes", action="store_true")
     parser.add_argument("--opencode", action="store_true")
     args = parser.parse_args(argv)
     if not args.hermes and not args.opencode:
         parser.error("Choose --hermes, --opencode, or both")
-    # Ensure token placed under config_dir (XDG_CONFIG_HOME/jev-router/)
+    # Ensure token placed under config_dir (XDG_CONFIG_HOME/routewise/)
     setup_token.main()
     token_path = paths.token_file()
     if args.hermes:
-        dest = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "plugins" / "model-providers" / "jev-auto"
+        dest = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "plugins" / "model-providers" / "routewise"
         dest.mkdir(parents=True, exist_ok=True)
         for name in ("__init__.py", "plugin.yaml"):
-            shutil.copy2(ROOT / "integrations" / "hermes" / "jev-auto" / name, dest / name)
-        alias = {"provider": "jev-auto", "model": "auto",
-                 "base_url": f"http://127.0.0.1:{PORT}/v1", "key_env": "JEV_AUTO_API_KEY"}
+            shutil.copy2(ROOT / "integrations" / "hermes" / "routewise" / name, dest / name)
+        alias = {"provider": "routewise", "model": "auto",
+                 "base_url": f"http://127.0.0.1:{PORT}/v1", "key_env": "ROUTEWISE_API_KEY"}
         subprocess.run(["hermes", "config", "set", "model.aliases.hermes-auto", json.dumps(alias)], check=True)
         print("Hermes: /model hermes-auto (default unchanged)")
     if args.opencode:
         path = paths.opencode_config()
         cfg = json.loads(path.read_text()) if path.exists() else {}
-        cfg.setdefault("providers", {})["jev-auto"] = {
-            "name": "Jev Auto", "package": "@opencode/ai/providers/openai-compatible",
+        cfg.setdefault("providers", {})["routewise"] = {
+            "name": "Routewise", "package": "@opencode/ai/providers/openai-compatible",
             "settings": {"baseURL": f"http://127.0.0.1:{PORT}/v1",
                          "apiKey": "{file:" + str(token_path) + "}"},
             "models": {"auto": {"modelID": "auto", "name": "Auto",
@@ -50,7 +50,7 @@ def main(argv=None):
                 isinstance(p, dict) and p.get("package") == str(ROOT / "integrations" / "opencode"))]
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
-        print("OpenCode: jev-auto/auto (default unchanged)")
+        print("OpenCode: routewise/auto (default unchanged)")
     print("Start the local server: " + str(ROOT / "scripts" / "serve.sh"))
 
 

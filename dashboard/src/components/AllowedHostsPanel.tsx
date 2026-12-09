@@ -51,7 +51,7 @@ export function AllowedHostsPanel({ config, onSaved }: AllowedHostsPanelProps) {
       <h3>Allowed hosts</h3>
       <p>
         Extra DNS names this dashboard may be reached on, for example a Tailscale Service such as
-        <code> jev-mac.your-tailnet.ts.net</code>. One name per line, exact match only, served over HTTPS.
+        <code> rw-mac.your-tailnet.ts.net</code>. One name per line, exact match only, served over HTTPS.
         Loopback addresses always work. This list can only be changed from this machine at
         <code> http://127.0.0.1</code>.
       </p>

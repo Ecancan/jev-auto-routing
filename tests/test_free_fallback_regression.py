@@ -1,7 +1,7 @@
 """Free means zero billed price, never a low relative quota score."""
 from unittest.mock import patch
 import pytest
-from jev_router import catalog, proxy, pool
+from routewise import catalog, proxy, pool
 
 
 def model(name, price='0', **kw) -> dict:

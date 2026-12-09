@@ -19,7 +19,7 @@ package-lock.json.tmp
 # --- Machine-specific / generated (never commit) ----------------------------
 # var/ holds this machine's routing policy, dashboard label, capability matrix
 # and any backups: it is state, not source. The tracked defaults live in
-# src/jev_router/data/.
+# src/routewise/data/.
 var/
 routes.json
 dashboard-host.json

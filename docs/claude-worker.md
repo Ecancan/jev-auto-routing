@@ -15,7 +15,7 @@ No OAuth token is read or forwarded. Delegated tool schemas from the harness are
 ```json
 "claude_worker": {
   "enabled": true,
-  "workdir": "/home/hermes/claude-workspace",
+  "workdir": "/home/routewise/claude-workspace",
   "workloads": ["coding", "agentic"],
   "min_difficulty": "medium",
   "permission_mode": "acceptEdits",
@@ -40,7 +40,7 @@ Tests: `tests/test_claude_worker.py` (fake binary).
 The central VM runs the worker with unrestricted tools:
 
 ```json
-"claude_worker": {"enabled": true, "workdir": "/home/hermes/claude-workspace",
+"claude_worker": {"enabled": true, "workdir": "/home/routewise/claude-workspace",
   "workloads": ["coding", "agentic"], "min_difficulty": "medium",
   "permission_mode": "bypassPermissions", "allowed_tools": [], "disallowed_tools": [],
   "max_turns": 40, "timeout_seconds": 3600}

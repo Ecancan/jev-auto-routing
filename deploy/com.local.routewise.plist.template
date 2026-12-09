@@ -2,9 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.local.jev-auto</string>
-  <key>ProgramArguments</key><array><string>/bin/sh</string><string>__HOME__/jev-router/scripts/serve.sh</string></array>
-  <key>WorkingDirectory</key><string>__HOME__/jev-router</string>
+  <key>Label</key><string>com.local.routewise</string>
+  <key>ProgramArguments</key><array><string>/bin/sh</string><string>__HOME__/routewise/scripts/serve.sh</string></array>
+  <key>WorkingDirectory</key><string>__HOME__/routewise</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HERMES_HOME</key><string>__HOME__/.hermes</string>
@@ -13,7 +13,7 @@
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>10</integer>
-  <key>StandardOutPath</key><string>__HOME__/.hermes/logs/jev-proxy.log</string>
-  <key>StandardErrorPath</key><string>__HOME__/.hermes/logs/jev-proxy.log</string>
+  <key>StandardOutPath</key><string>__HOME__/.hermes/logs/routewise.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/.hermes/logs/routewise.log</string>
 </dict>
 </plist>

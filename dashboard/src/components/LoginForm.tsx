@@ -27,7 +27,7 @@ export function LoginForm({ pending, error, onSubmit }: LoginFormProps) {
     <section className="panel login-panel" aria-labelledby={`${fieldId}-heading`}>
       <h2 id={`${fieldId}-heading`}>Local management session</h2>
       <p className="text-secondary">
-        Enter the value from this machine's Hermes <code>jev-auto-token</code> file. It is never sent anywhere but
+        Enter the value from this machine's Hermes <code>routewise-token</code> file. It is never sent anywhere but
         this request, and the dashboard never stores it.
       </p>
       <form onSubmit={handleSubmit}>

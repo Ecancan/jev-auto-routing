@@ -1,4 +1,4 @@
-"""Coverage tests for small jev_router modules.
+"""Coverage tests for small routewise modules.
 
 Real signatures only; no network, no real HOME, no subprocesses.
 """
@@ -12,25 +12,25 @@ from pathlib import Path
 
 import pytest
 
-import jev_router.cli as cli_mod
-import jev_router.paths as paths_mod
-from jev_router import setup_token
-from jev_router.evolution import classifier, linkage
-from jev_router.claude_subscription import ClaudeSubscriptionUnsupportedError, complete
+import routewise.cli as cli_mod
+import routewise.paths as paths_mod
+from routewise import setup_token
+from routewise.evolution import classifier, linkage
+from routewise.claude_subscription import ClaudeSubscriptionUnsupportedError, complete
 
 
 # --------------------------------------------------------------------------- #
 
 def test_main_guard(tmp_path, monkeypatch):
-    """jev_router.__main__ executes cli.main and propagates SystemExit."""
-    import jev_router.proxy as proxy_mod
+    """routewise.__main__ executes cli.main and propagates SystemExit."""
+    import routewise.proxy as proxy_mod
 
     monkeypatch.setattr(proxy_mod, "main", lambda argv: 0)
     old_argv = sys.argv
-    sys.argv = ["jev-router"]
+    sys.argv = ["routewise"]
     try:
         with pytest.raises(SystemExit) as exc:
-            runpy.run_module("jev_router.__main__", run_name="__main__", alter_sys=True)
+            runpy.run_module("routewise.__main__", run_name="__main__", alter_sys=True)
     finally:
         sys.argv = old_argv
     assert exc.value.code == 0
@@ -40,7 +40,7 @@ def test_main_guard(tmp_path, monkeypatch):
 
 def _patch_subcommand_mains(monkeypatch):
     for mod_name in ("proxy", "router", "install"):
-        mod = __import__(f"jev_router.{mod_name}", fromlist=["main"])
+        mod = __import__(f"routewise.{mod_name}", fromlist=["main"])
         monkeypatch.setattr(mod, "main", lambda argv, _m=mod_name: f"called:{_m}")
 
 
@@ -72,7 +72,7 @@ def test_cli_serve_help_prints_and_returns_zero(monkeypatch, tmp_path, capsys):
     _patch_subcommand_mains(monkeypatch)
     assert cli_mod.main(["serve", "-h"]) == 0
     out = capsys.readouterr().out
-    assert "jev-router" in out or "serve" in out
+    assert "routewise" in out or "serve" in out
 
 
 # setup_token ------------------------------------------------------------------ #
@@ -82,7 +82,7 @@ def _setup_token_paths(monkeypatch, tmp_path, env_exists=False, token_exists=Fal
     env_file = tmp_path / "env"
     token_file = tmp_path / "token"
     if env_exists:
-        env_file.write_text("JEV_AUTO_API_KEY=stored-key\n")
+        env_file.write_text("ROUTEWISE_API_KEY=stored-key\n")
     if token_exists:
         token_file.write_text(token_content + "\n")
     monkeypatch.setattr(setup_token.paths, "hermes_env_file", lambda: env_file)
@@ -93,7 +93,7 @@ def _setup_token_paths(monkeypatch, tmp_path, env_exists=False, token_exists=Fal
 def test_setup_token_generates_when_nothing_exists(monkeypatch, tmp_path, capsys):
     env_file, token_file = _setup_token_paths(monkeypatch, tmp_path)
     setup_token.main()
-    assert "JEV_AUTO_API_KEY=" in env_file.read_text()
+    assert "ROUTEWISE_API_KEY=" in env_file.read_text()
     assert token_file.exists()
     assert token_file.read_text().strip() == env_file.read_text().split("=", 1)[1].strip()
     assert oct(token_file.stat().st_mode & 0o777) == "0o600"
@@ -105,7 +105,7 @@ def test_setup_token_reuses_env_key(monkeypatch, tmp_path):
         monkeypatch, tmp_path, env_exists=True, token_exists=False
     )
     setup_token.main()
-    assert env_file.read_text() == "JEV_AUTO_API_KEY=stored-key\n"
+    assert env_file.read_text() == "ROUTEWISE_API_KEY=stored-key\n"
     assert token_file.read_text().strip() == "stored-key"
 
 
@@ -115,7 +115,7 @@ def test_setup_token_reuses_token_file(monkeypatch, tmp_path):
         token_content="token-file-key",
     )
     setup_token.main()
-    assert env_file.read_text() == "JEV_AUTO_API_KEY=token-file-key\n"
+    assert env_file.read_text() == "ROUTEWISE_API_KEY=token-file-key\n"
 
 
 def test_setup_token_mismatch_raises(monkeypatch, tmp_path):
@@ -138,15 +138,15 @@ def test_claude_version_guard_raises_on_old_python(monkeypatch):
     orig = sys.version_info
     try:
         sys.version_info = (2, 7)
-        if "jev_router.claude_subscription" in sys.modules:
-            del sys.modules["jev_router.claude_subscription"]
+        if "routewise.claude_subscription" in sys.modules:
+            del sys.modules["routewise.claude_subscription"]
         with pytest.raises(RuntimeError, match="Python 3.9+"):
-            importlib.import_module("jev_router.claude_subscription")
+            importlib.import_module("routewise.claude_subscription")
     finally:
         sys.version_info = orig
-        if "jev_router.claude_subscription" in sys.modules:
-            del sys.modules["jev_router.claude_subscription"]
-        import jev_router.claude_subscription  # noqa: F401
+        if "routewise.claude_subscription" in sys.modules:
+            del sys.modules["routewise.claude_subscription"]
+        import routewise.claude_subscription  # noqa: F401
 
 
 # classifier -------------------------------------------------------------------- #
@@ -320,9 +320,9 @@ def test_hermes_home_env_and_default(monkeypatch, tmp_path):
 def test_config_dir_env_and_default(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    assert paths_mod.config_dir() == tmp_path / ".config" / "jev-router"
+    assert paths_mod.config_dir() == tmp_path / ".config" / "routewise"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
-    assert paths_mod.config_dir() == tmp_path / "xdg" / "jev-router"
+    assert paths_mod.config_dir() == tmp_path / "xdg" / "routewise"
 
 
 def test_repo_root_and_data_dir():
@@ -335,9 +335,9 @@ def test_repo_root_and_data_dir():
 
 def test_var_dir_env_and_default(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
-    monkeypatch.delenv("JEV_ROUTER_VAR_DIR", raising=False)
+    monkeypatch.delenv("ROUTEWISE_VAR_DIR", raising=False)
     assert paths_mod.var_dir() == paths_mod.repo_root() / "var"
-    monkeypatch.setenv("JEV_ROUTER_VAR_DIR", str(tmp_path / "var"))
+    monkeypatch.setenv("ROUTEWISE_VAR_DIR", str(tmp_path / "var"))
     assert paths_mod.var_dir() == tmp_path / "var"
 
 
@@ -346,9 +346,9 @@ def test_state_dir_prefers_hermes_home(monkeypatch, tmp_path):
     monkeypatch.delenv("HERMES_HOME", raising=False)
     hh = tmp_path / ".hermes"
     hh.mkdir(parents=True, exist_ok=True)
-    # No jev-auto-token -> config_dir branch
+    # No routewise-token -> config_dir branch
     assert paths_mod.state_dir() == paths_mod.config_dir()
-    (hh / "jev-auto-token").touch()
+    (hh / "routewise-token").touch()
     assert paths_mod.state_dir() == hh
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "envhome"))
     assert paths_mod.state_dir() == tmp_path / "envhome"
@@ -357,8 +357,8 @@ def test_state_dir_prefers_hermes_home(monkeypatch, tmp_path):
 def test_ledger_and_token_files(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     monkeypatch.delenv("HERMES_HOME", raising=False)
-    assert paths_mod.ledger_file() == paths_mod.config_dir() / "jev-auto-usage.sqlite3"
-    assert paths_mod.token_file() == paths_mod.config_dir() / "jev-auto-token"
+    assert paths_mod.ledger_file() == paths_mod.config_dir() / "routewise-usage.sqlite3"
+    assert paths_mod.token_file() == paths_mod.config_dir() / "routewise-token"
 
 
 def test_hermes_env_file_name_branches(monkeypatch, tmp_path):
@@ -371,9 +371,9 @@ def test_hermes_env_file_name_branches(monkeypatch, tmp_path):
 
 def test_session_state_and_credentials_and_health(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
-    monkeypatch.delenv("JEV_ROUTER_STATE", raising=False)
+    monkeypatch.delenv("ROUTEWISE_STATE", raising=False)
     assert paths_mod.session_state() == paths_mod.config_dir() / "sessions.json"
-    monkeypatch.setenv("JEV_ROUTER_STATE", str(tmp_path / "sessions.json"))
+    monkeypatch.setenv("ROUTEWISE_STATE", str(tmp_path / "sessions.json"))
     assert paths_mod.session_state() == tmp_path / "sessions.json"
     assert paths_mod.credentials_store() == paths_mod.config_dir() / "credentials.json"
     assert paths_mod.auth_health_cache() == paths_mod.config_dir() / "auth_health.json"
@@ -388,27 +388,27 @@ def test_opencode_config_env_and_default(monkeypatch, tmp_path):
 def test_maybe_var_env_override_and_legacy(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     override = tmp_path / "override.json"
-    monkeypatch.setenv("JEV_ROUTER_CONFIG", str(override))
-    assert paths_mod.maybe_var("routes.json", "JEV_ROUTER_CONFIG") == override
-    monkeypatch.delenv("JEV_ROUTER_CONFIG", raising=False)
+    monkeypatch.setenv("ROUTEWISE_CONFIG", str(override))
+    assert paths_mod.maybe_var("routes.json", "ROUTEWISE_CONFIG") == override
+    monkeypatch.delenv("ROUTEWISE_CONFIG", raising=False)
     # var path missing, legacy missing -> var path returned
-    assert paths_mod.maybe_var("routes.json", "JEV_ROUTER_CONFIG") == paths_mod.var_dir() / "routes.json"
+    assert paths_mod.maybe_var("routes.json", "ROUTEWISE_CONFIG") == paths_mod.var_dir() / "routes.json"
 
 
 def test_maybe_var_var_path_exists(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
-    monkeypatch.delenv("JEV_ROUTER_CONFIG", raising=False)
+    monkeypatch.delenv("ROUTEWISE_CONFIG", raising=False)
     vdir = tmp_path / "custom-var"
-    monkeypatch.setenv("JEV_ROUTER_VAR_DIR", str(vdir))
+    monkeypatch.setenv("ROUTEWISE_VAR_DIR", str(vdir))
     vdir.mkdir(parents=True, exist_ok=True)
     (vdir / "routes.json").write_text("{}")
-    assert paths_mod.maybe_var("routes.json", "JEV_ROUTER_CONFIG") == vdir / "routes.json"
+    assert paths_mod.maybe_var("routes.json", "ROUTEWISE_CONFIG") == vdir / "routes.json"
 
 
 def test_ensure_var_dir_creates(monkeypatch, tmp_path):
     _set_home(monkeypatch, tmp_path)
     target = tmp_path / "brandnew-var"
-    monkeypatch.setenv("JEV_ROUTER_VAR_DIR", str(target))
+    monkeypatch.setenv("ROUTEWISE_VAR_DIR", str(target))
     assert not target.exists()
     result = paths_mod.ensure_var_dir()
     assert result == target

@@ -7,7 +7,7 @@ flat 0.40 imputed score and Jev could not tell Gemma from Tinsel statically.
 """
 import pytest
 
-from jev_router import catalog
+from routewise import catalog
 
 
 def _free_model(model_id, **extra):
@@ -46,7 +46,7 @@ def test_score_lookup_matches_free_ids_and_dated_slugs():
 
 
 def test_free_fallback_ranks_measured_free_models_by_workload_score(monkeypatch):
-    from jev_router import proxy
+    from routewise import proxy
 
     gemma = _free_model("google/gemma-4-31b-it:free", created=100)
     nemotron = _free_model("nvidia/nemotron-3.5-super-vl:free", created=200)

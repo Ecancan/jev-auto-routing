@@ -12,7 +12,7 @@ What was inspected
   `hermes_state_maintenance.py`, `gateway/session_route_identity.py`), read
   only for field names and storage shape -- no real conversation content was
   copied anywhere.
-- `src/jev_router/proxy.py` and `src/jev_router/ledger.py` in this repo.
+- `src/routewise/proxy.py` and `src/routewise/ledger.py` in this repo.
 - `~/.hermes/sessions/*.json` directory listing and top-level key names only
   (these are `request_dump_*` debug captures with keys
   `timestamp, session_id, reason, request, error`; they are not the durable
@@ -42,11 +42,11 @@ Identifiers available to correlate a turn:
   when the surface that showed it to the user supplied one).
 - `timestamp` per message (fallback only; see risks below).
 
-How a turn flows through jev-router
+How a turn flows through routewise
 ------------------------------------
 1. Hermes calls the OpenAI-compatible endpoint `/v1/chat/completions` on the
-   loopback jev-router proxy (`model: "auto"`). It already can (and for this
-   feature, must) set `X-Jev-Session` (`proxy.py: session_key()`); without it,
+   loopback routewise proxy (`model: "auto"`). It already can (and for this
+   feature, must) set `X-Routewise-Session` (`proxy.py: session_key()`); without it,
    `session_key()` falls back to a SHA-256 hash of the first user message,
    which is stable across tool-call follow-ups but not something an importer
    can derive without the exact first user text. `proxy.py: handle_post()`
@@ -94,7 +94,7 @@ Ambiguity sources ("who actually answered" is not always one row)
 
 Linkage design introduced in this stage
 -----------------------------------------
-Additive, non-breaking changes only (`src/jev_router/ledger.py`):
+Additive, non-breaking changes only (`src/routewise/ledger.py`):
 - `events` gained one more additive column, `turn_id TEXT DEFAULT ''`, via the
   same per-column `ALTER TABLE ... ADD COLUMN` pattern already used for
   `reason`/`model_reason`/`route`. Existing rows get `''` and remain readable
@@ -103,7 +103,7 @@ Additive, non-breaking changes only (`src/jev_router/ledger.py`):
   this stage besides passing the new value) and every existing test
   (`tests/test_ledger.py`) keeps working untouched.
 - `proxy.py: handle_post()` computes one opaque `turn_id` per HTTP request:
-  the caller's own `X-Jev-Turn` header value when present (so an opted-in
+  the caller's own `X-Routewise-Turn` header value when present (so an opted-in
   Hermes session can send a value derived from the `platform_message_id` it
   is about to persist for the delivered answer -- never the raw text), else a
   locally generated `uuid4().hex`. That same `turn_id` is threaded through
@@ -111,7 +111,7 @@ Additive, non-breaking changes only (`src/jev_router/ledger.py`):
   row written for one HTTP call (the failed attempts and the one that
   succeeded) shares it. This does not touch routing/selection logic: it is
   pure telemetry plumbing on top of the existing `record_event()` calls.
-- `src/jev_router/evolution/linkage.py` (new, read-only, no routing imports)
+- `src/routewise/evolution/linkage.py` (new, read-only, no routing imports)
   defines attribution purely in terms of that column: a `turn_id` is
   **attributed** when it has exactly one `kind='inference' AND
   status='complete'` row; any other count (zero, e.g. every attempt failed or
@@ -125,7 +125,7 @@ Additive, non-breaking changes only (`src/jev_router/ledger.py`):
 v1 scope: opted-in Hermes sessions only
 ------------------------------------------
 This design assumes the calling client passes a header per turn and, when it
-wants durable join-ability, a stable value in `X-Jev-Turn`. That is true for
+wants durable join-ability, a stable value in `X-Routewise-Turn`. That is true for
 Hermes once it is updated to send one (not yet done as part of this stage --
 no Hermes-side change was made or needed for this stage's deliverables). Any
 other OpenAI-compatible client of this proxy (a bare `curl`, a different

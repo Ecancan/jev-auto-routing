@@ -1,6 +1,6 @@
 """RETIRED. Opt-in Jev routing at Hermes turn admission, before prompt/transport construction.
 
-Kept for reference only: the active design is the loopback provider (src/jev_router/proxy.py),
+Kept for reference only: the active design is the loopback provider (src/routewise/proxy.py),
 which needs no Hermes source hook. See legacy/README.md.
 No credentials are persisted here; secrets stay with Hermes and OpenRouter.
 """
@@ -13,15 +13,15 @@ import os
 from pathlib import Path
 import sqlite3
 
-LOG = logging.getLogger("jev.native")
-ROUTER_PATH = Path(__file__).resolve().parents[1] / "src" / "jev_router" / "router.py"
-VIRTUAL_PROVIDER = "jev-auto"
+LOG = logging.getLogger("routewise.native")
+ROUTER_PATH = Path(__file__).resolve().parents[1] / "src" / "routewise" / "router.py"
+VIRTUAL_PROVIDER = "routewise"
 VIRTUAL_MODEL = "auto"
 DB_NAME = "jev-native-state.sqlite3"
 
 
 def _router():
-    spec = importlib.util.spec_from_file_location("jev_router_core_native", ROUTER_PATH)
+    spec = importlib.util.spec_from_file_location("routewise_core_native", ROUTER_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

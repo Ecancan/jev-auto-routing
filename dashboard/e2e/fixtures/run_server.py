@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Seed a throwaway router config + synthetic ledger, then serve it.
 
-Must be launched with HERMES_HOME and JEV_ROUTER_VAR_DIR already pointed at
+Must be launched with HERMES_HOME and ROUTEWISE_VAR_DIR already pointed at
 an isolated temp directory (see dashboard/e2e/fixtures/paths.ts /
 playwright.config.ts). This script refuses to run without that, so an E2E
 run can never seed data into, or serve, a real machine's state.
@@ -19,9 +19,9 @@ import time
 
 def main():
     home = os.environ.get("HERMES_HOME", "")
-    var_dir = os.environ.get("JEV_ROUTER_VAR_DIR", "")
+    var_dir = os.environ.get("ROUTEWISE_VAR_DIR", "")
     if not home or not var_dir:
-        raise SystemExit("refusing to run without an isolated HERMES_HOME/JEV_ROUTER_VAR_DIR")
+        raise SystemExit("refusing to run without an isolated HERMES_HOME/ROUTEWISE_VAR_DIR")
     if home in ("/", str_home_default()) or var_dir in ("/",):
         raise SystemExit("refusing to run against what looks like a real home directory")
 
@@ -34,8 +34,8 @@ def main():
     for path in (home, var_dir):
         shutil.rmtree(path, ignore_errors=True)
 
-    from jev_router import ledger, paths, proxy, setup_token
-    from jev_router.evolution import store as evolution_store
+    from routewise import ledger, paths, proxy, setup_token
+    from routewise.evolution import store as evolution_store
 
     setup_token.main()
     seed_config(paths)

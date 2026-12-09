@@ -1,7 +1,7 @@
 import time
 import unittest
 
-from jev_router import pool, router
+from routewise import pool, router
 
 CFG = {"routing_mode": "subscription_pool", "pool": {}}
 MATRIX = [

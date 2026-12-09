@@ -13,7 +13,7 @@ import urllib.request
 _CACHE: dict[str, tuple[float, object]] = {}
 _LOCK = threading.Lock()
 TTL = 3600
-LOG = logging.getLogger("jev.catalog")
+LOG = logging.getLogger("routewise.catalog")
 
 # Official benchmark endpoints are not equivalent: never compare raw scores
 # across tasks or sources. The scores only rank candidates within one workload.

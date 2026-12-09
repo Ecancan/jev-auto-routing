@@ -1,0 +1,17 @@
+# System-wide server install (see docs/guides/self-hosted-subscription-router-setup.md, Step 8).
+[Unit]
+Description=Routewise LLM router (loopback 127.0.0.1:8766)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=routewise
+WorkingDirectory=/opt/routewise
+EnvironmentFile=-/etc/routewise/env
+ExecStart=/bin/sh /opt/routewise/scripts/serve.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

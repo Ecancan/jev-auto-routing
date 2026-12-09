@@ -6,7 +6,7 @@ import plugin from '../integrations/opencode/index.js'
 
 test('OpenCode v2 plugin switches provider before prompt and leaves prompt unchanged on direct route', async () => {
   process.env.HERMES_HOME = '/nonexistent-hermes-home-for-test'
-  process.env.JEV_ROUTER_STATE = join(homedir(), '.hermes', 'cache', 'scratch', 'jev-router-plugin-test-state.json')
+  process.env.ROUTEWISE_STATE = join(homedir(), '.hermes', 'cache', 'scratch', 'routewise-plugin-test-state.json')
   delete process.env.OPENROUTER_API_KEY
   let callback, switched, logged
   const context = {

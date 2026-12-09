@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Re-apply the Jev Auto call sites in Hermes agent/turn_context.py after a Hermes update."""
+"""Re-apply the Routewise call sites in Hermes agent/turn_context.py after a Hermes update."""
 import sys
 from pathlib import Path
 
 ANCHOR = "    original_user_message = persist_user_message if persist_user_message is not None else user_message\n"
 CALL = (
-    "    # Local opt-in Jev Auto: select the actual provider before prompt and\n"
+    "    # Local opt-in Routewise: select the actual provider before prompt and\n"
     "    # compaction construction. Inactive sessions are untouched. Fail closed if\n"
     "    # a selected route cannot be activated (never call the virtual endpoint).\n"
     "    from agent.jev_native import route_turn as _jev_route_turn\n"
@@ -27,7 +27,7 @@ HOOK = Path.home() / ".hermes/hermes-agent/agent/jev_native.py"
 
 def main():
     if not HOOK.exists():
-        print("ERROR: agent/jev_native.py symlink is missing; recreate it -> jev-router/hermes_native.py", file=sys.stderr)
+        print("ERROR: agent/jev_native.py symlink is missing; recreate it -> routewise/hermes_native.py", file=sys.stderr)
         return 1
     for target in TARGETS:
         if not target.exists():

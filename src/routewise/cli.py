@@ -1,4 +1,4 @@
-"""Unified command line: ``jev-router [serve|route|install|matrix]``.
+"""Unified command line: ``routewise [serve|route|install|matrix]``.
 
 Serving is the default so the existing supervisors (LaunchAgent, systemd,
 ``scripts/serve.sh``) keep working unchanged.
@@ -43,8 +43,8 @@ def main(argv=None):
 
     if name == "serve" and rest and rest[0] in ("-h", "--help"):
         parser = argparse.ArgumentParser(
-            prog="jev-router",
-            description="Jev Auto — loopback OpenAI-compatible router",
+            prog="routewise",
+            description="Routewise — loopback OpenAI-compatible router",
         )
         sub = parser.add_subparsers(dest="command", metavar="{serve,route,install}")
         for key, (help_text, _) in commands.items():

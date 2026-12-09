@@ -1,9 +1,9 @@
 """Turn/delivered-answer linkage over the existing usage ledger.
 
 Stage 1 (docs/evolution/feasibility.md) design: each inference-kind ledger row
-(``jev_router.ledger``) may now carry an opaque ``turn_id`` (additive column,
+(``routewise.ledger``) may now carry an opaque ``turn_id`` (additive column,
 ``ledger.record(..., turn_id=...)``), set by ``proxy.py`` from the caller's
-``X-Jev-Turn`` header when present, else a locally-generated id so the row is
+``X-Routewise-Turn`` header when present, else a locally-generated id so the row is
 still uniquely joinable. A delivered answer is attributable to exactly one
 ledger row when its ``turn_id`` has exactly one ``kind='inference'
 AND status='complete'`` row; any other count (0, or more than 1, e.g.

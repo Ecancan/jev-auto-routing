@@ -6,8 +6,8 @@ import sys
 
 import pytest
 
-from jev_router import claude_worker as cw
-from jev_router import proxy
+from routewise import claude_worker as cw
+from routewise import proxy
 
 FAKE = r'''#!{py}
 import json, os, sys
@@ -153,7 +153,7 @@ def test_full_permission_mode_passes_no_tool_flags(worker):
 
 
 def test_example_routes_keep_worker_disabled():
-    from jev_router import management, paths
+    from routewise import management, paths
     cfg = json.loads(paths.routes_example().read_text())
     assert cfg["claude_worker"]["enabled"] is False
     management.validate(cfg)

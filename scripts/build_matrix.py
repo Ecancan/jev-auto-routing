@@ -34,7 +34,7 @@ LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from jev_router import paths  # noqa: E402
+from routewise import paths  # noqa: E402
 
 OUT_JSON = paths.matrix_json()
 OUT_MD = paths.matrix_markdown()
@@ -185,7 +185,7 @@ def refresh_codex_models(subscriptions):
     """Never send a model ID absent from the signed-in CLI's live catalog."""
     if "openai-codex" not in subscriptions:
         return
-    from jev_router.codex_subscription import fetch_catalog
+    from routewise.codex_subscription import fetch_catalog
     try:
         live = fetch_catalog("")
         known = subscriptions["openai-codex"]
@@ -198,7 +198,7 @@ def refresh_codex_models(subscriptions):
 def build(probe_live=True):
     if probe_live:
         _bootstrap()
-    from jev_router import catalog, proxy
+    from routewise import catalog, proxy
     key = proxy.openrouter_key()
     if not key:
         raise SystemExit("OpenRouter key unavailable: benchmarks cannot be fetched")

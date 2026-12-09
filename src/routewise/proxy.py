@@ -25,7 +25,7 @@ import threading
 
 from . import auth_health, catalog, claude_worker, ledger, management, matrix_refresh, paths, pool, router
 
-LOG = logging.getLogger("jev.proxy")
+LOG = logging.getLogger("routewise.proxy")
 MAX_REQUEST = 16 * 1024 * 1024
 HOST = "127.0.0.1"
 PORT = 8766
@@ -143,7 +143,7 @@ def is_failure_signal(text: str) -> bool:
 
 
 def session_key(body, headers):
-    explicit = headers.get("X-Jev-Session", "")
+    explicit = headers.get("X-Routewise-Session", "") or headers.get("X-Jev-Session", "")
     if explicit:
         return explicit[:200]
     # Stable across tool calls and follow-ups, without reading a harness's DB.
@@ -507,7 +507,7 @@ def subscription_payload(result):
             for t in choice.message.tool_calls
         ]
     usage = result.usage
-    return {"id": "chatcmpl-jev-" + uuid.uuid4().hex, "object": "chat.completion",
+    return {"id": "chatcmpl-rw-" + uuid.uuid4().hex, "object": "chat.completion",
             "created": int(time.time()), "model": "auto",
             "choices": [{"index": 0, "message": message, "finish_reason": choice.finish_reason}],
             "usage": {"prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
@@ -630,7 +630,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/health":
                 self.send_json(200, {"status": "ok", **matrix_refresh.matrix_status(self.cfg)})
             else:
-                self.send_json(200, {"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "jev-auto"}]})
+                self.send_json(200, {"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "routewise"}]})
             return
         self.send_json(404, {"error": {"message": "not found"}})
 
@@ -674,9 +674,9 @@ class Handler(BaseHTTPRequestHandler):
             # Opaque per-turn correlation id for the evolution/linkage feature (docs/evolution/
             # feasibility.md): a Hermes caller that opts in sends its own stable turn id (e.g.
             # derived from the platform_message_id it will persist for the delivered answer) via
-            # X-Jev-Turn; other callers get a locally-generated id so each HTTP call still gets a
+            # X-Routewise-Turn; other callers get a locally-generated id so each HTTP call still gets a
             # distinct, joinable turn_id in the ledger, even without caller support.
-            turn_id = (self.headers.get("X-Jev-Turn", "") or "")[:200] or uuid.uuid4().hex
+            turn_id = (self.headers.get("X-Routewise-Turn", "") or self.headers.get("X-Jev-Turn", "") or "")[:200] or uuid.uuid4().hex
             if any(not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user", "assistant", "tool", "function") for m in body["messages"]):
                 return self.send_json(400, {"error": {"message": "invalid message structure"}})
             with management.LOCK:
@@ -869,7 +869,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not body.get("stream"):
                     return self
                 handler.open_sse()
-                chunk = {"id": "chatcmpl-jev-" + uuid.uuid4().hex, "object": "chat.completion.chunk",
+                chunk = {"id": "chatcmpl-rw-" + uuid.uuid4().hex, "object": "chat.completion.chunk",
                          "created": int(time.time()), "model": "auto",
                          "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}
                 data = b"data: " + json.dumps(chunk).encode() + b"\n\n"
@@ -905,7 +905,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main(argv=None):
     import argparse
-    parser = argparse.ArgumentParser(prog="jev-router serve", description="Jev Auto local provider (loopback only)")
+    parser = argparse.ArgumentParser(prog="routewise serve", description="Routewise local provider (loopback only)")
     parser.add_argument("--port", type=int, default=PORT)
     args = parser.parse_args(argv)
     Handler.cfg = management.validate(router.read_config())

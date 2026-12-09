@@ -4,8 +4,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from jev_router import ledger
-from jev_router.evolution import importer, store
+from routewise import ledger
+from routewise.evolution import importer, store
 
 
 def _make_sessions_db(path, rows):

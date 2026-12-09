@@ -1,5 +1,5 @@
 {
-  "name": "jev-router-opencode-v2",
+  "name": "routewise-opencode-v2",
   "version": "0.1.0",
   "type": "module",
   "exports": "./index.js",

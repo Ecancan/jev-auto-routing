@@ -1,4 +1,4 @@
-"""Claude Code as a steerable worker behind the Jev router.
+"""Claude Code as a steerable worker behind Routewise.
 
 This is NOT a Chat Completions transport. When Jev (or the worker policy)
 delegates a prompt here, the unmodified ``claude`` binary -- signed in on this
@@ -192,7 +192,7 @@ def complete(body, model, sid, cfg):
     if not owner:
         job["done"].wait(float(config(cfg)["timeout_seconds"]) + 60)
         if job["result"] is not None:
-            return {**job["result"], "id": "chatcmpl-jev-" + uuid.uuid4().hex}
+            return {**job["result"], "id": "chatcmpl-rw-" + uuid.uuid4().hex}
         raise job["error"] or ClaudeWorkerError("claude worker job did not finish", 504)
     try:
         job["result"] = _run(body, model, sid, cfg)
@@ -274,7 +274,7 @@ def _run(body, model, sid, cfg):
     prompt_tokens = int(usage.get("input_tokens", 0) or 0) + int(usage.get("cache_read_input_tokens", 0) or 0) \
         + int(usage.get("cache_creation_input_tokens", 0) or 0)
     completion_tokens = int(usage.get("output_tokens", 0) or 0)
-    return {"id": "chatcmpl-jev-" + uuid.uuid4().hex, "object": "chat.completion",
+    return {"id": "chatcmpl-rw-" + uuid.uuid4().hex, "object": "chat.completion",
             "created": int(time.time()), "model": "auto",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": result},
                          "finish_reason": "stop"}],

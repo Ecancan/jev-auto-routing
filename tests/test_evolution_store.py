@@ -4,7 +4,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from jev_router.evolution import store
+from routewise.evolution import store
 
 
 class StoreTests(unittest.TestCase):
@@ -35,7 +35,7 @@ class StoreTests(unittest.TestCase):
 
     def test_reset_clears_only_outcomes_tables_never_events(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"HERMES_HOME": temp}):
-            from jev_router import ledger
+            from routewise import ledger
             ledger.record("s1", "inference", "openrouter", "m", "coding", "complete",
                           {"cost": 0.001}, "reported", turn_id="t1")
             with store.connect() as db:

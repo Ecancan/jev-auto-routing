@@ -1,6 +1,13 @@
-# Local dashboard and integration management
+# Dashboard and system management
 
-Open `http://127.0.0.1:8766/dashboard` while the router is running. Sign in with the existing Hermes `routewise-token` value using the password field. Never send that value, OAuth credentials, or API keys in chat. The token is never written to `localStorage`; it is exchanged once at `POST /api/session` for an HttpOnly/SameSite=Strict cookie that lasts one hour and can be invalidated with **Sign out**.
+Open `http://127.0.0.1:8766/dashboard` (or the router's allow-listed HTTPS name) while the router is running.
+
+**Accounts, not the token.** People sign in with an e-mail and password. The proxy bearer token (`routewise-token`) is only for API clients such as Hermes, OpenCode and the `/routewise` status plugin; the panel no longer accepts it as a sign-in. Overview, Activity and Limits are readable without signing in; everything that changes the router needs an account.
+
+- **First start.** When `<state dir>/dashboard-users.json` does not exist, the router seeds one account from `ROUTEWISE_DASHBOARD_EMAIL` (default `admin@routewise.local`) and `ROUTEWISE_DASHBOARD_PASSWORD` (default `routewise`). Put the e-mail in the service environment file (for example `/etc/routewise/env`) before the first start. The seeded password is flagged, and the panel keeps asking for a new one until it is changed under **Account**.
+- **Storage.** Passwords are PBKDF2-SHA256 (310,000 iterations, per-user salt) in a 0600 file. Sessions are HttpOnly, `SameSite=Strict` cookies (`Secure` on HTTPS) that last 12 hours. Five failed sign-ins for one e-mail, or 30 overall, within five minutes return 429.
+- **Password change** signs out the account's other sessions. **Access → Accounts** adds accounts, sets a temporary password (the user must change it) and removes accounts; the last account and your own cannot be removed.
+- **Recovery from a terminal:** `routewise dashboard-user list` and `routewise dashboard-user set-password <email>` (prompts, or `--password-stdin`).
 
 The UI is a prebuilt React + TypeScript single-page app, committed under `src/routewise/data/dashboard/` (`index.html` plus hashed `assets/`). The Python package stays dependency-free: nothing at runtime needs Node, npm, or a build step. If that build is missing, the server falls back to the legacy single-file `src/routewise/data/dashboard.html` (kept for compatibility); see [Serving and fallback](#serving-and-fallback).
 
@@ -14,7 +21,7 @@ npm ci                 # install devDependencies (React, Vite, Vitest, Playwrigh
 npm run dev             # local dev server with HMR, proxies nothing: point it at a running router separately
 npm run typecheck       # tsc -b --noEmit
 npm run lint            # oxlint
-npm test                # vitest run: components, API client, settings-form validation
+npm test                # vitest run: API client, sign-in page, formatting
 npm run build            # tsc -b && vite build -> writes src/routewise/data/dashboard/
 ```
 
@@ -30,18 +37,21 @@ npx playwright install chromium   # once, downloads the pinned browser
 npm run test:e2e
 ```
 
-`playwright.config.ts` starts an isolated Python server itself (`e2e/fixtures/paths.ts` picks a fixture `HERMES_HOME`/`ROUTEWISE_VAR_DIR` and an unused port), so e2e tests never touch the real `~/.hermes` state or the live LaunchAgent. The suite covers sign-in, overview render against seeded ledger data, activity-log filtering, a settings round-trip, a 401 path, and sign-out; it fails on any browser console error or CSP violation. Full-page screenshots at 1440 and 375px land in `artifacts/e2e/screenshots/` (git-ignored) for manual visual review.
+`playwright.config.ts` starts an isolated Python server itself (`e2e/fixtures/paths.ts` picks a fixture `HERMES_HOME`/`ROUTEWISE_VAR_DIR` and an unused port), so e2e tests never touch the real `~/.hermes` state or the live LaunchAgent. The suite covers the public overview and activity, a rejected sign-in, a saved routing change that survives reload, and a password change followed by sign-out and sign-in with the new password; it fails on any browser console error or CSP violation. Full-page screenshots at 1440 and 375px land in `artifacts/e2e/screenshots/` (git-ignored) for manual visual review.
 
-## Working controls
+## What the panel manages
 
-- **OpenRouter:** enter a newly supplied API key, validate it against OpenRouter's `/api/v1/key`, and save it atomically in `~/.config/routewise/credentials.json` (0600; containing directory 0700). The key applies to new requests without a restart. Verify and remove controls are functional. Removal creates an explicit empty owned store, so an inherited environment key is not silently restored on restart. Existing Hermes/OpenCode secret stores are never modified. With no owned store, an inherited environment key or Hermes's public runtime credential resolver provides backward-compatible key lookup; credentials are not copied.
-- **ChatGPT/Codex:** status is parsed from `hermes auth status openai-codex`. Connect opens the fixed `hermes auth add openai-codex` native flow in macOS Terminal only after a click. Inference still depends on the existing Hermes auxiliary adapter; CLI login is not live inference verification.
-- **Claude subscription:** a modern native Claude CLI's `auth status` is checked only after `claude --help` confirms that an actual `auth` subcommand exists. Connect opens the fixed `claude auth login` command only when that capability is present. Old Claude versions can interpret unknown positional commands as prompts, so the dashboard blocks rather than pretending this works. The official experimental DirectSDK plugin exists, but no plugin/default was installed/changed and this router's Claude inference bridge is **not implemented or selectable**. Third-party Claude requests can draw paid extra usage; a subscription is not a promise of free generic API access.
-- **Hermes gateway:** read-only `hermes gateway status`; a launchd PID is reported as process status, not inference health. Never restarts the gateway.
-- **OpenCode:** read-only `opencode models --standalone` checks `routewise/auto` registration. Registration is not an inference test.
-- **Routes:** edit provider, configured fallback model, Jev decision model, premium opt-in, minimum OpenRouter balance, minimum confidence, and allow-delegation. Save merges with existing configuration, preserves unrelated fields, validates the complete required route set and supported provider/model syntax, atomically replaces `routes.json`, and clears shared session/catalog caches. Validation errors show inline next to the offending field instead of a generic banner. A 30-second background refresh never overwrites a field the operator is mid-edit on. Jev can still select a different eligible live-catalog model: the model field is a fallback, not a pin. Model syntax validation does not prove account entitlement.
+Every key of `routes.json` is editable from the panel; saved changes are validated, written atomically and used from the next request without a restart.
 
-API and subscription identity is derived from the **executed provider**, not a route named `subscription`. The current configuration has an OpenRouter provider under that route; it is API usage. Backend inference errors return an HTTP/SSE error and do not silently trigger paid inference failover. Existing decision/catalog fallback reasons are shown in the event table; no synthetic inference attempts are invented.
+- **Routes and decisions:** routing mode (subscription pool or legacy), free-only fallback, premium spending, delegation hints, Jev decision model and ordered decision backends, minimum confidence, the subscription route (provider, model, credential, order), budget and premium routes with their selection policy (minimum context, max input/output price, free models), and the OpenRouter balance floor. The strict family rule applies in the browser and on the server: Claude ids only via `anthropic`/`claude-code`, GPT ids only via `openai-codex`.
+- **Subscription pool:** plans in the pool with credentials and target shares (must add up to 100%), shortlist size, per-plan slots, every scoring weight (`share_alpha`, `limit_used_soft`/`hard`, `limit_alpha`, `pace_alpha`, recency, imputed penalty), cost weight per difficulty, the matrix file and its automatic rebuild age (`matrix_refresh.max_age_seconds`, 0 = off). Empty fields fall back to `pool.DEFAULTS`.
+- **Claude Code worker:** on/off, workloads, minimum difficulty, permission mode, model, working directory, binary, max turns, timeout, transcript/result size and allowed/blocked tool rules.
+- **Integrations:** sign-in state per subscription CLI on the host. Codex (`codex login --device-auth`) and OpenCode Go (`opencode-console login`) can be signed in from the panel: the router runs the device flow in the background and shows the verification link and one-time code. Codex deletes `~/.codex/auth.json` when a new sign-in starts, so the router copies it aside first and restores it if the sign-in is cancelled or fails. Claude Code is signed in on the host with its own CLI. OpenRouter keys are verified against `/api/v1/key` and stored in `~/.config/routewise/credentials.json` (0600).
+- **Access:** accounts (above) and allowed host names. A remote session may change the host list, but only from a signed-in account, and never in a way that removes the host it is using.
+- **System:** machine label, revision, config path, API token fingerprint (never the token), capability matrix age and a **Rebuild now** action.
+- **Limits:** live usage windows per subscription from `/api/limits`.
+
+API and subscription identity is derived from the **executed provider**, not a route named `subscription`. Backend inference errors return an HTTP/SSE error and do not silently trigger paid inference failover.
 
 ## Serving and fallback
 
@@ -51,18 +61,20 @@ When the build directory is missing (a checkout that skipped `npm run build`, or
 
 ## Endpoints
 
-All `/api/*` reads and mutations require a local bearer token or authenticated cookie, except session bootstrap. Loopback Host+bound-port validation and foreign-Origin rejection apply. The public HTML contains no data credentials; `/health` and `/v1/models` remain public capability probes.
+All `/api/*` management reads and writes need a signed-in account cookie or the bearer token, except `POST /api/session` and `POST /api/logout`. `GET /api/stats` and `GET /api/limits` are public read-only metadata. Loopback Host+port validation (or an exact allow-listed HTTPS name) and foreign-Origin rejection always apply.
 
-- `POST /api/session` — `{ "token": "<local token>" }`; establishes the cookie.
-- `POST /api/logout` — invalidates the current cookie session.
-- `GET /api/config`, `POST /api/config` — read/patch editable route and policy configuration.
-- `GET /api/integrations/status` — redacted configured/verified/unavailable states and verification limits.
-- `POST /api/integrations/openrouter` — `{ "api_key": "<new key>" }` or `{ "remove": true }`.
-- `POST /api/integrations/openrouter/verify` — verify the current runtime key; verification expires after five minutes and is not inference verification.
-- `POST /api/integrations/openai-codex/connect`, `POST /api/integrations/claude-subscription/connect` — fixed allowlisted native Terminal login commands, never caller-supplied shell commands.
-- `GET /api/stats` — totals, models, daily reported cost and last 100 usage events.
-
-Configuration edits accept `routes`, `model_selection`, `decision_model`, `premium_enabled`, `minimum_openrouter_balance_usd`, `min_confidence`, and `allow_delegation`. Required routes are `subscription`, `budget`, and `premium`. Supported routed providers remain `openrouter` and `openai-codex`. This contract is unchanged from the legacy dashboard; the React client's `src/api/client.ts` types every response and treats missing/null fields as absent rather than inventing defaults.
+- `POST /api/session` — `{ "email", "password" }`; sets the cookie and returns the public profile.
+- `POST /api/logout` — ends the current session.
+- `GET /api/me` — the signed-in account (`email`, `must_change_password`, timestamps); 401 for bearer-only calls.
+- `POST /api/account/password` — `{ "current_password", "new_password" }`; account sessions only.
+- `GET /api/users`, `POST /api/users` — `{ "action": "add" | "reset_password" | "remove", "email", "password"? }`; account sessions only.
+- `GET /api/config`, `POST /api/config` — read or patch any of `routes`, `model_selection`, `decision_model`, `decision_backends`, `premium_enabled`, `allow_delegation`, `fallback_free_only`, `routing_mode`, `minimum_openrouter_balance_usd`, `min_confidence`, `allowed_hosts`, `pool`, `claude_worker`, `matrix_refresh`.
+- `GET /api/system`, `POST /api/system` — instance facts; `{ "machine" }` sets the label.
+- `POST /api/matrix/refresh` — start a background capability-matrix rebuild (single-flight).
+- `GET /api/integrations/status` — sign-in state per provider, never CLI output or account identifiers.
+- `GET|POST /api/integrations/<openai-codex|opencode-go>/device-login` — status, start, or `{ "cancel": true }`.
+- `POST /api/integrations/openrouter` — `{ "api_key" }` or `{ "remove": true }`; `POST /api/integrations/openrouter/verify`.
+- `GET /api/evolution`, `GET /api/usage` — aggregate reports.
 
 ## Usage and privacy
 

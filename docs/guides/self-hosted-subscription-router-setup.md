@@ -189,6 +189,11 @@ sudoedit /etc/routewise/env       # add one line: OPENROUTER_API_KEY=sk-or-...
 
 **Check:** `sudo grep -c '^OPENROUTER_API_KEY=' /etc/routewise/env` prints `1`.
 
+Add `ROUTEWISE_DASHBOARD_EMAIL=<you@example.com>` to the same file. On first start the router
+creates that dashboard account with the password `routewise` and asks for a new one after the first
+sign-in. To choose the initial password instead, also set `ROUTEWISE_DASHBOARD_PASSWORD`, or run
+`routewise dashboard-user set-password <you@example.com>` as the service user.
+
 ## Step 5 — Connect the ChatGPT Codex subscription
 
 Requirements: a ChatGPT plan with Codex access. Routewise talks to the official `codex` CLI

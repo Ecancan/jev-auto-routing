@@ -1,3 +1,5 @@
+import { fileURLToPath, URL } from 'node:url'
+import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 // `vitest/config` re-exports Vite's `defineConfig` already merged with the
 // `test` field's types, so this one import replaces both the separate
@@ -9,12 +11,17 @@ import { configDefaults, defineConfig } from 'vitest/config'
 // Build output lands directly in the Python package so the published wheel
 // stays stdlib-only: no Node is required at install or run time.
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
+  resolve: {
+    alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
+  },
   base: '/dashboard/',
   build: {
     outDir: '../src/routewise/data/dashboard',
     emptyOutDir: true,
     assetsDir: 'assets',
+    // recharts + Radix in one internal-tool bundle; served once and cached as immutable.
+    chunkSizeWarningLimit: 1000,
   },
   test: {
     environment: 'jsdom',

@@ -54,16 +54,26 @@ describe('api client', () => {
     expect(error.status).toBe(0)
   })
 
-  it('posts the session token as a JSON body', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) })
+  it('signs in with e-mail and password, never a token', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ email: 'ops@example.com' }) })
     vi.stubGlobal('fetch', fetchMock)
-    await api.session('secret-token')
+    await api.signIn('ops@example.com', 'correct-horse')
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/session',
       expect.objectContaining({
         method: 'POST',
-        body: JSON.stringify({ token: 'secret-token' }),
+        body: JSON.stringify({ email: 'ops@example.com', password: 'correct-horse' }),
       }),
+    )
+  })
+
+  it('changes the password with current and new values', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ status: 'password_changed' }) })
+    vi.stubGlobal('fetch', fetchMock)
+    await api.changePassword('old-password', 'new-password-1')
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/account/password',
+      expect.objectContaining({ body: JSON.stringify({ current_password: 'old-password', new_password: 'new-password-1' }) }),
     )
   })
 

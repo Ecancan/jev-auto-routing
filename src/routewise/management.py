@@ -16,12 +16,14 @@ import time
 import urllib.parse
 import urllib.request
 
-from . import paths
+from . import dashboard_users, device_login, paths
 from .evolution import metrics as evolution_metrics_mod
 from .evolution import store as evolution_store
 
 LOCK = threading.RLock()
-SESSIONS = {}
+SESSIONS = {}  # cookie value -> {"email": str, "exp": float}
+SESSION_SECONDS = 12 * 3600
+THROTTLE = dashboard_users.LoginThrottle()
 VERIFIED_KEYS = {}
 
 
@@ -145,7 +147,112 @@ def validate(cfg):
             elif field in ('minimum_context', 'max_input_usd_per_million', 'max_output_usd_per_million'):
                 if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
                     raise ValueError('invalid selection limit')
+    if 'pool' in cfg:
+        validate_pool(cfg['pool'], routed_providers)
+    if 'claude_worker' in cfg:
+        validate_claude_worker(cfg['claude_worker'])
+    if 'matrix_refresh' in cfg:
+        refresh = cfg['matrix_refresh']
+        if not isinstance(refresh, dict) or set(refresh) - {'max_age_seconds'}:
+            raise ValueError('matrix_refresh only accepts max_age_seconds')
+        age = refresh.get('max_age_seconds', 86400)
+        if type(age) is not int or age < 0 or age > 30 * 86400:
+            raise ValueError('matrix_refresh.max_age_seconds must be 0 (off) to 2592000')
     return cfg
+
+
+def _number(value, name, low=0.0, high=None, integer=False):
+    kinds = (int,) if integer else (int, float)
+    if type(value) not in kinds or not math.isfinite(value) or value < low or (high is not None and value > high):
+        raise ValueError('invalid ' + name)
+
+
+POOL_NUMBERS = {'share_alpha': (0, 10), 'share_prior_tokens': (0, 10_000_000), 'limit_used_soft': (0, 1),
+                'limit_used_hard': (0, 1), 'limit_alpha': (0, 10), 'pace_alpha': (0, 10),
+                'recency_penalty': (0, 1), 'imputed_penalty': (0, 1)}
+POOL_INTS = {'shortlist_size': (1, 20), 'per_subscription': (1, 10), 'recency_window': (0, 200)}
+CREDENTIAL_RE = r'[A-Za-z0-9][A-Za-z0-9._\-]{0,99}'
+
+
+def validate_pool(pool, providers):
+    if not isinstance(pool, dict):
+        raise ValueError('pool must be an object')
+    known = {'matrix', 'subscriptions', 'target_share', 'cost_weight', *POOL_NUMBERS, *POOL_INTS}
+    if set(pool) - known:
+        raise ValueError('unknown pool field: ' + ', '.join(sorted(set(pool) - known)))
+    if 'matrix' in pool and (not isinstance(pool['matrix'], str) or not re.fullmatch(r'[A-Za-z0-9._/-]{1,200}', pool['matrix'])):
+        raise ValueError('invalid pool.matrix path')
+    subs = pool.get('subscriptions', [])
+    if not isinstance(subs, list) or len(subs) > 10:
+        raise ValueError('pool.subscriptions must be a list')
+    for sub in subs:
+        if not isinstance(sub, dict) or sub.get('provider') not in providers:
+            raise ValueError('unsupported provider in pool.subscriptions')
+        if 'credential' in sub and (not isinstance(sub['credential'], str) or not re.fullmatch(CREDENTIAL_RE, sub['credential'])):
+            raise ValueError('invalid credential in pool.subscriptions')
+    share = pool.get('target_share', {})
+    if not isinstance(share, dict):
+        raise ValueError('pool.target_share must be an object')
+    for provider, value in share.items():
+        if provider not in providers:
+            raise ValueError('unsupported provider in pool.target_share')
+        _number(value, 'target share', 0, 1)
+    if share and abs(sum(share.values()) - 1) > 0.01:
+        raise ValueError('pool.target_share must add up to 1')
+    weights = pool.get('cost_weight', {})
+    if not isinstance(weights, dict) or set(weights) - {'simple', 'moderate', 'hard'}:
+        raise ValueError('pool.cost_weight accepts simple, moderate and hard')
+    for value in weights.values():
+        _number(value, 'cost weight', 0, 10)
+    for field, (low, high) in POOL_NUMBERS.items():
+        if field in pool:
+            _number(pool[field], 'pool.' + field, low, high)
+    for field, (low, high) in POOL_INTS.items():
+        if field in pool:
+            _number(pool[field], 'pool.' + field, low, high, integer=True)
+    if pool.get('limit_used_soft', 0) > pool.get('limit_used_hard', 1):
+        raise ValueError('pool.limit_used_soft must not exceed limit_used_hard')
+
+
+WORKER_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'bypassPermissions')
+WORKER_DIFFICULTIES = ('simple', 'medium', 'hard')
+WORKLOADS = ('coding', 'agentic', 'science', 'engineering', 'multilingual', 'finance', 'legal', 'medical', 'general', 'creative')
+TOOL_RE = r'[A-Za-z][A-Za-z0-9_]{0,63}(\([^()\n]{1,120}\))?'
+
+
+def validate_claude_worker(worker):
+    if not isinstance(worker, dict):
+        raise ValueError('claude_worker must be an object')
+    known = {'enabled', 'binary', 'workdir', 'model', 'permission_mode', 'allowed_tools', 'disallowed_tools',
+             'max_turns', 'timeout_seconds', 'workloads', 'min_difficulty', 'max_transcript_chars', 'max_result_chars'}
+    if set(worker) - known:
+        raise ValueError('unknown claude_worker field: ' + ', '.join(sorted(set(worker) - known)))
+    if 'enabled' in worker and type(worker['enabled']) is not bool:
+        raise ValueError('claude_worker.enabled must be boolean')
+    for field in ('binary', 'workdir'):
+        value = worker.get(field, '')
+        if not isinstance(value, str) or (value and not re.fullmatch(r'[~/][A-Za-z0-9._/ -]{0,255}', value)):
+            raise ValueError('claude_worker.%s must be an absolute path or empty' % field)
+    model = worker.get('model', '')
+    if not isinstance(model, str) or (model and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/+\-]{0,199}', model)):
+        raise ValueError('invalid claude_worker.model')
+    if model and 'claude' not in model.lower() and model not in ('sonnet', 'opus', 'haiku'):
+        raise ValueError('claude_worker.model must be a Claude model')
+    if worker.get('permission_mode', 'acceptEdits') not in WORKER_PERMISSION_MODES:
+        raise ValueError('claude_worker.permission_mode must be one of ' + ', '.join(WORKER_PERMISSION_MODES))
+    if worker.get('min_difficulty', 'medium') not in WORKER_DIFFICULTIES:
+        raise ValueError('claude_worker.min_difficulty must be simple, medium or hard')
+    for field in ('allowed_tools', 'disallowed_tools'):
+        tools = worker.get(field, [])
+        if not isinstance(tools, list) or len(tools) > 50 or any(not isinstance(t, str) or not re.fullmatch(TOOL_RE, t) for t in tools):
+            raise ValueError('claude_worker.%s must be tool names like Read or Bash(git:*)' % field)
+    workloads = worker.get('workloads', [])
+    if not isinstance(workloads, list) or any(w not in WORKLOADS for w in workloads):
+        raise ValueError('claude_worker.workloads must come from: ' + ', '.join(WORKLOADS))
+    for field, low, high in (('max_turns', 1, 500), ('timeout_seconds', 30, 6 * 3600),
+                             ('max_transcript_chars', 1000, 1_000_000), ('max_result_chars', 1000, 1_000_000)):
+        if field in worker:
+            _number(worker[field], 'claude_worker.' + field, low, high, integer=True)
 
 
 def run(args):
@@ -158,30 +265,72 @@ def run(args):
         return None
 
 
+def _codex_signed_in():
+    result = run(['codex', 'login', 'status'])
+    text = (getattr(result, 'stdout', '') or '') + (getattr(result, 'stderr', '') or '')
+    if result and result.returncode == 0 and re.search(r'(?i)logged in', text) and not re.search(r'(?i)not logged in', text):
+        return True
+    hermes = run(['hermes', 'auth', 'status', 'openai-codex'])
+    return bool(hermes and hermes.returncode == 0 and re.search(r'(?im)^\s*openai-codex:? logged in\s*$', hermes.stdout))
+
+
+def _claude_signed_in():
+    help_result = run(['claude', '--help'])
+    if not (help_result and help_result.returncode == 0 and re.search(r'(?m)^\s+auth(?:\s|$)', help_result.stdout)):
+        return None
+    result = run(['claude', 'auth', 'status'])
+    try:
+        return json.loads(result.stdout).get('loggedIn') is True if result else None
+    except (ValueError, AttributeError):
+        return None
+
+
 def status(handler):
-    # Output is parsed internally; CLI text, account identifiers and tokens never leave this module.
-    codex = run(['hermes', 'auth', 'status', 'openai-codex'])
-    codex_ok = bool(codex and codex.returncode == 0 and re.search(r'(?im)^\s*openai-codex:? logged in\s*$', codex.stdout))
-    claude_help = run(['claude', '--help'])
-    claude_supports_auth = bool(claude_help and claude_help.returncode == 0 and re.search(r'(?m)^\s+auth(?:\s|$)', claude_help.stdout))
-    claude = run(['claude', 'auth', 'status']) if claude_supports_auth else None
-    native = None
-    if claude:
-        try:
-            native = json.loads(claude.stdout).get('loggedIn') is True
-        except (ValueError, AttributeError):
-            pass
-    gateway = run(['hermes', 'gateway', 'status'])
-    models = run(['opencode', 'models', '--standalone'])
+    """Per-provider sign-in state. CLI text, account identifiers and tokens never leave this module."""
     import hashlib
+    from . import go_subscription
     verified_at = VERIFIED_KEYS.get(hashlib.sha256(handler.key.encode()).hexdigest(), 0) if handler.key else 0
     verified = time.time() - verified_at < 300
+    codex = _codex_signed_in()
+    try:
+        go = [label for label, _ in go_subscription.go_credentials()]
+    except Exception:
+        go = []
+    claude = _claude_signed_in()
     return {
-        'openrouter': {'configured': bool(handler.key), 'verified': verified, 'verified_at': verified_at or None, 'state': 'key_verified' if verified else 'configured' if handler.key else 'unavailable', 'access_mode': 'api', 'routed': True, 'note': 'Use Verify to validate key; presence is not connectivity.'},
-        'openai-codex': {'configured': codex_ok, 'verified': codex_ok, 'state': 'cli_verified' if codex_ok else 'unverified', 'access_mode': 'subscription', 'routed': True, 'note': 'Hermes auxiliary adapter dependency; auth status is not inference verification.'},
-        'claude-subscription': {'configured': native is True, 'verified': native is True, 'state': 'cli_verified' if native else 'cli_error' if claude and claude.returncode != 0 else 'unverified' if claude else 'unavailable', 'access_mode': 'subscription', 'routed': False, 'note': ('Native CLI auth available. ' if claude_supports_auth else 'Installed CLI is missing, incompatible, or too old for auth status; update native Claude Code. ') + 'Official experimental DirectSDK exists (Hermes >=0.21.4); this router bridge is not implemented/selectable. Third-party calls may draw paid extra usage. No plugin installed or defaults changed.'},
-        'hermes-gateway': {'state': 'launchd_running' if gateway and gateway.returncode == 0 and 'Gateway is supervised by launchd (PID ' in gateway.stdout else 'unverified', 'verified': bool(gateway and gateway.returncode == 0 and 'Gateway is supervised by launchd (PID ' in gateway.stdout), 'note': 'Read-only launchd process status; no restart. This is not an inference health check.'},
-        'opencode': {'state': 'model_registered' if models and models.returncode == 0 and 'routewise/auto' in models.stdout else 'unverified', 'verified': bool(models and models.returncode == 0 and 'routewise/auto' in models.stdout), 'note': 'Model registration only; not a live inference check.'},
+        'openrouter': {'label': 'OpenRouter', 'access_mode': 'api', 'state': 'key_verified' if verified else 'configured' if handler.key else 'missing',
+                       'signed_in': bool(handler.key), 'verified': verified, 'verified_at': verified_at or None,
+                       'note': 'API key for Jev decisions, budget and free models. Presence is not connectivity; use Verify'},
+        'openai-codex': {'label': 'ChatGPT / Codex', 'access_mode': 'subscription', 'state': 'signed_in' if codex else 'signed_out',
+                         'signed_in': bool(codex), 'device_login': device_login.available('openai-codex'),
+                         'note': 'Codex CLI sign-in on the router host. Starting a new sign-in replaces the current one'},
+        'opencode-go': {'label': 'OpenCode Go', 'access_mode': 'subscription', 'state': 'signed_in' if go else 'signed_out',
+                        'signed_in': bool(go), 'credentials': go, 'device_login': device_login.available('opencode-go'),
+                        'note': 'Go API key or OpenCode Console sign-in, tried in that order'},
+        'claude-code': {'label': 'Claude Code', 'access_mode': 'subscription', 'state': 'signed_in' if claude else 'signed_out' if claude is False else 'cli_missing',
+                        'signed_in': bool(claude), 'device_login': False,
+                        'note': 'Used by the Claude Code worker; sign in on the host with the Claude CLI'},
+    }
+
+
+def system_info(h):
+    """Read-only facts about this router: build, matrix, machine label, token fingerprint."""
+    import hashlib
+    import socket
+    from . import matrix_refresh
+    try:
+        machine = json.loads(paths.dashboard_host().read_text())['machine']
+    except (OSError, ValueError, KeyError, TypeError):
+        machine = ''
+    revision = run(['git', '-C', str(paths.repo_root()), 'rev-parse', '--short', 'HEAD'])
+    return {
+        'machine': machine,
+        'hostname': socket.gethostname(),
+        'revision': revision.stdout.strip() if revision and revision.returncode == 0 else None,
+        'config_path': str(type(h).config_path),
+        'token_fingerprint': hashlib.sha256(h.local_token.encode()).hexdigest()[:12] if h.local_token else None,
+        'matrix': matrix_refresh.matrix_status(type(h).cfg),
+        'session_hours': SESSION_SECONDS // 3600,
     }
 
 
@@ -265,23 +414,48 @@ def local_request(h):
     return strict_loopback(h) or allowed_host_request(h)
 
 
-def authorized(h):
+def _session_cookie(h):
     from http.cookies import SimpleCookie
-    if not h.local_token:
-        return False
-    if hmac.compare_digest(h.headers.get('Authorization', ''), 'Bearer ' + h.local_token):
-        return True
     try:
-        cookie = SimpleCookie(h.headers.get('Cookie', ''))
-        session = cookie.get('rw_session')
-        return bool(session and SESSIONS.get(session.value, 0) > time.time())
+        morsel = SimpleCookie(h.headers.get('Cookie', '')).get('rw_session')
     except Exception:
-        return False
+        return None
+    return morsel.value if morsel else None
 
 
-# Read-only usage metadata (no prompts, no secrets) may be viewed without the token; every
+def session_user(h):
+    """E-mail of the signed-in dashboard account, or None (bearer API calls have no user)."""
+    value = _session_cookie(h)
+    if not value:
+        return None
+    with LOCK:
+        entry = SESSIONS.get(value)
+        if not entry or entry['exp'] <= time.time():
+            SESSIONS.pop(value, None)
+            return None
+        return entry['email']
+
+
+def bearer(h):
+    return bool(h.local_token) and hmac.compare_digest(h.headers.get('Authorization', ''), 'Bearer ' + h.local_token)
+
+
+def authorized(h):
+    """API clients use the bearer token; people use an account session cookie."""
+    return bearer(h) or session_user(h) is not None
+
+
+def _drop_sessions(email, keep=None):
+    with LOCK:
+        for value in [v for v, e in SESSIONS.items() if e['email'] == email and v != keep]:
+            del SESSIONS[value]
+
+
+# Read-only usage metadata (no prompts, no secrets) may be viewed without signing in; every
 # management read/write stays authenticated. The loopback Host/Origin check still applies.
 PUBLIC_READS = frozenset({'/api/stats'})
+# Reachable without a session so the sign-in screen can work.
+UNAUTHENTICATED_POSTS = frozenset({'/api/session', '/api/logout'})
 
 
 def get(h):
@@ -293,8 +467,20 @@ def get(h):
     if path in PUBLIC_READS:
         return False
     if not authorized(h):
-        h.send_json(401, {'error': {'message': 'Sign in with local proxy token'}})
+        h.send_json(401, {'error': {'message': 'Sign in to continue'}})
         return True
+    if path == '/api/me':
+        user = session_user(h)
+        if not user:
+            h.send_json(401, {'error': {'message': 'Sign in to continue'}}); return True
+        h.send_json(200, dashboard_users.public_view(user) or {}); return True
+    if path == '/api/users':
+        h.send_json(200, {'users': dashboard_users.list_users()}); return True
+    if path == '/api/system':
+        h.send_json(200, system_info(h)); return True
+    if path.startswith('/api/integrations/') and path.endswith('/device-login'):
+        provider = path[len('/api/integrations/'):-len('/device-login')]
+        h.send_json(200, device_login.status(provider)); return True
     if path == '/api/integrations/status':
         h.send_json(200, status(h)); return True
     if path == '/api/evolution':
@@ -305,34 +491,89 @@ def get(h):
 def post(h, body):
     cls = type(h)
     if h.path == '/api/session':
-        if not h.local_token or not hmac.compare_digest(str(body.get('token', '')), h.local_token):
-            h.send_json(401, {'error': {'message': 'invalid token'}}); return True
+        # People sign in with an account; the proxy bearer token is for API clients only.
+        email = dashboard_users.normalize_email(body.get('email'))
+        if THROTTLE.blocked(email):
+            h.send_json(429, {'error': {'message': 'Too many failed attempts. Try again in a few minutes'}}); return True
+        user = dashboard_users.authenticate(email, body.get('password'))
+        if not user:
+            THROTTLE.fail(email)
+            h.send_json(401, {'error': {'message': 'E-mail or password is incorrect'}}); return True
+        THROTTLE.succeed(email)
         token = secrets.token_urlsafe(32)
         with LOCK:
             now = time.time()
-            for expired in list(SESSIONS):
-                if SESSIONS[expired] < now:
-                    del SESSIONS[expired]
-            SESSIONS[token] = now + 3600
+            for expired in [v for v, e in SESSIONS.items() if e['exp'] < now]:
+                del SESSIONS[expired]
+            SESSIONS[token] = {'email': user, 'exp': now + SESSION_SECONDS}
+        payload = json.dumps(dashboard_users.public_view(user)).encode()
         h.send_response(200)
         secure = '' if strict_loopback(h) else '; Secure'
-        h.send_header('Set-Cookie', 'rw_session=' + token + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600' + secure)
-        h.send_header('Content-Length', '2'); h.send_header('Content-Type', 'application/json'); h.send_header('Cache-Control', 'no-store')
-        h.end_headers(); h.wfile.write(b'{}'); return True
+        h.send_header('Set-Cookie', 'rw_session=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d%s' % (token, SESSION_SECONDS, secure))
+        h.send_header('Content-Length', str(len(payload))); h.send_header('Content-Type', 'application/json'); h.send_header('Cache-Control', 'no-store')
+        h.end_headers(); h.wfile.write(payload); return True
     if h.path == '/api/logout':
-        from http.cookies import SimpleCookie
-        cookie = SimpleCookie(h.headers.get('Cookie', ''))
-        session = cookie.get('rw_session')
-        if session:
-            SESSIONS.pop(session.value, None)
+        value = _session_cookie(h)
+        if value:
+            with LOCK:
+                SESSIONS.pop(value, None)
         h.send_json(200, {'status':'signed_out'}); return True
+    if h.path == '/api/account/password':
+        user = session_user(h)
+        if not user:
+            h.send_json(401, {'error': {'message': 'Sign in to change your password'}}); return True
+        try:
+            dashboard_users.change_password(user, body.get('current_password'), body.get('new_password'))
+        except PermissionError as exc:
+            h.send_json(403, {'error': {'message': str(exc)}}); return True
+        _drop_sessions(user, keep=_session_cookie(h))
+        h.send_json(200, {'status': 'password_changed', 'user': dashboard_users.public_view(user)}); return True
+    if h.path == '/api/users':
+        acting = session_user(h)
+        if not acting:
+            h.send_json(403, {'error': {'message': 'Accounts can only be managed from a signed-in session'}}); return True
+        action = body.get('action')
+        if action == 'add':
+            user = dashboard_users.add_user(body.get('email'), body.get('password'))
+        elif action == 'reset_password':
+            user = dashboard_users.reset_password(body.get('email'), body.get('password'))
+            _drop_sessions(user['email'])
+        elif action == 'remove':
+            dashboard_users.remove_user(body.get('email'), acting=acting)
+            _drop_sessions(dashboard_users.normalize_email(body.get('email')))
+            user = None
+        else:
+            raise ValueError('action must be add, reset_password or remove')
+        h.send_json(200, {'status': 'ok', 'user': user, 'users': dashboard_users.list_users()}); return True
+    if h.path == '/api/system':
+        if set(body) - {'machine'}:
+            raise ValueError('only the machine label can be changed here')
+        machine = str(body.get('machine', '')).strip()
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}', machine):
+            raise ValueError('Machine label: letters, numbers, space, dot, dash or underscore, up to 64')
+        atomic_json(paths.dashboard_host(), {'machine': machine})
+        h.send_json(200, system_info(h)); return True
+    if h.path == '/api/matrix/refresh':
+        from . import matrix_refresh
+        started = matrix_refresh.force_refresh()
+        h.send_json(200, {'started': started, **matrix_refresh.matrix_status(cls.cfg)}); return True
+    if h.path.startswith('/api/integrations/') and h.path.endswith('/device-login'):
+        provider = h.path[len('/api/integrations/'):-len('/device-login')]
+        if body.get('cancel') is True:
+            h.send_json(200, device_login.cancel(provider)); return True
+        h.send_json(200, device_login.start(provider)); return True
     if h.path == '/api/config':
-        allowed = {'routes','model_selection','decision_model','premium_enabled','minimum_openrouter_balance_usd','min_confidence','allow_delegation','decision_backends','allowed_hosts','fallback_free_only','routing_mode'}
+        allowed = {'routes','model_selection','decision_model','premium_enabled','minimum_openrouter_balance_usd','min_confidence','allow_delegation','decision_backends','allowed_hosts','fallback_free_only','routing_mode','pool','claude_worker','matrix_refresh'}
         if set(body) - allowed:
             raise ValueError('unknown editable field')
         if 'allowed_hosts' in body and not strict_loopback(h):
-            # The trust boundary may only be widened from the machine itself.
-            h.send_json(403, {'error': {'message': 'allowed_hosts can only be changed from loopback'}}); return True
+            # Widening the trust boundary needs a signed-in person (not just an API token), and a
+            # remote session may never remove the host it is using right now.
+            current = (urllib.parse.urlsplit('https://' + h.headers.get('Host', '')).hostname or '')
+            if session_user(h) is None:
+                h.send_json(403, {'error': {'message': 'allowed_hosts can only be changed by a signed-in account or from loopback'}}); return True
+            if isinstance(body['allowed_hosts'], list) and current not in body['allowed_hosts']:
+                h.send_json(400, {'error': {'message': 'Keep %s in the list; removing it would lock this session out' % current}}); return True
         with LOCK:
             cfg = copy.deepcopy(cls.cfg)
             for key, value in body.items():

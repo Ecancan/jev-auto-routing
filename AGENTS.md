@@ -107,7 +107,7 @@ Before finishing an installation, report which of these were actually exercised:
 
 ## 7. Contribution rules for agents
 
-- Keep implementation in `src/routewise/`; `legacy/` is not installed runtime code.
+- Keep implementation in `src/routewise/`.
 - Put new on-disk path logic in `src/routewise/paths.py`, not scattered through modules.
 - Preserve the client-facing model `auto`, loopback binding, bearer authentication, and opt-in premium spending.
 - Add tests for behavior changes. Do not commit credentials, `.env`, tokens, SQLite ledgers, session state, generated matrices, or `var/` contents.

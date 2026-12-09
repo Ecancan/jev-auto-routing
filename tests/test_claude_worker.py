@@ -157,3 +157,62 @@ def test_example_routes_keep_worker_disabled():
     cfg = json.loads(paths.routes_example().read_text())
     assert cfg["claude_worker"]["enabled"] is False
     management.validate(cfg)
+
+
+def test_heartbeat_keeps_stream_alive_and_reuses_headers(monkeypatch):
+    import io, time as _t
+    h = object.__new__(proxy.Handler)
+    h.wfile = io.BytesIO()
+    sent = []
+    h.send_response = lambda code: sent.append(code)
+    h.send_header = lambda *a: None
+    h.end_headers = lambda: None
+    h.HEARTBEAT_SECONDS = 0.05
+    with h.heartbeat({"stream": True}):
+        _t.sleep(0.5)
+    beats = h.wfile.getvalue().count(b"chat.completion.chunk")
+    assert sent == [200] and beats >= 2
+    h.open_sse()                      # second writer must not resend headers
+    assert sent == [200]
+    h2 = object.__new__(proxy.Handler)
+    h2.wfile = io.BytesIO()
+    with h2.heartbeat({"stream": False}):
+        pass
+    assert h2.wfile.getvalue() == b"" and not h2.sse_open
+
+
+def test_identical_retry_reuses_result_without_rerunning(worker):
+    cfg, calls = worker
+    body = {"messages": msgs(("user", "long task"))}
+    first = cw.complete(body, "claude-code", "retry1", cfg)
+    again = cw.complete(body, "claude-code", "retry1", cfg)
+    assert len(calls()) == 1
+    assert again["choices"] == first["choices"] and again["id"] != first["id"]
+
+
+def test_retry_while_running_attaches_to_same_job(worker, monkeypatch):
+    import threading as th
+    cfg, calls = worker
+    gate = th.Event()
+    real = cw._run
+    def slow(*a):
+        gate.wait(5)
+        return real(*a)
+    monkeypatch.setattr(cw, "_run", slow)
+    body = {"messages": msgs(("user", "attach me"))}
+    out = []
+    t1 = th.Thread(target=lambda: out.append(cw.complete(body, "claude-code", "retry2", cfg)))
+    t2 = th.Thread(target=lambda: out.append(cw.complete(body, "claude-code", "retry2", cfg)))
+    t1.start(); import time as _t; _t.sleep(0.1); t2.start(); _t.sleep(0.1); gate.set(); t1.join(); t2.join()
+    assert len(out) == 2 and len(calls()) == 1
+
+
+def test_failures_are_not_cached(worker, monkeypatch):
+    cfg, calls = worker
+    body = {"messages": msgs(("user", "flaky"))}
+    monkeypatch.setenv("FAKE_MODE", "limit")
+    with pytest.raises(cw.ClaudeWorkerError):
+        cw.complete(body, "claude-code", "retry3", cfg)
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    assert cw.complete(body, "claude-code", "retry3", cfg)["choices"][0]["message"]["content"].startswith("DONE")
+    assert len(calls()) == 2

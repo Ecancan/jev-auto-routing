@@ -21,6 +21,7 @@ import urllib.request
 import uuid
 
 import sqlite3
+import threading
 
 from . import auth_health, catalog, claude_worker, ledger, management, matrix_refresh, paths, pool, router
 
@@ -570,6 +571,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": {"message": message}})
         except Exception as exc:
             LOG.warning("request failed: %s", type(exc).__name__)
+            if self.sse_open:
+                return self.sse_error("Backend unavailable; see provider status")
             return self.send_json(502, {"error": {"message": "Backend unavailable; see provider status"}})
 
     def handle_post(self):
@@ -619,10 +622,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not body.get("stream"):
                 return self.send_json(200, payload)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
+            self.open_sse()
             for chunk in stream_chunks(payload):
                 self.wfile.write(b"data: " + json.dumps(chunk, ensure_ascii=False).encode() + b"\n\n")
             self.wfile.write(b"data: [DONE]\n\n")
@@ -645,7 +645,8 @@ class Handler(BaseHTTPRequestHandler):
             provider, model = decision["provider"], decision["model"]
             try:
                 if provider == claude_worker.PROVIDER:
-                    completion = claude_worker.complete(body, model, sid, self.cfg)
+                    with self.heartbeat(body):
+                        completion = claude_worker.complete(body, model, sid, self.cfg)
                 elif provider == "openai-codex":
                     completion = codex_completion(body, model)
                 else:
@@ -717,10 +718,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"Content-Type": "application/json", "Authorization": "Bearer " + key}, method="POST")
             with urllib.request.urlopen(request, timeout=180) as upstream:
                 if body.get("stream"):
-                    self.send_response(upstream.status)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.end_headers()
+                    self.open_sse(upstream.status)
                     started = True
                     for line in upstream:
                         if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
@@ -757,12 +755,71 @@ class Handler(BaseHTTPRequestHandler):
                 if decision.get("free_only") and remaining:
                     next_decision = {**decision, "model": remaining[0], "free_remaining": remaining[1:]}
                     return self.openrouter(body, next_decision, sid, turn_id)
+                if self.sse_open:
+                    return self.sse_error("OpenRouter request failed")
                 return self.send_json(code, {"error": {"message": "OpenRouter request failed", "code": code}})
             try:
                 self.wfile.write(b'data: {"error":{"message":"OpenRouter stream interrupted"}}\n\ndata: [DONE]\n\n')
                 self.wfile.flush()
             except OSError:
                 pass
+
+    sse_open = False
+    HEARTBEAT_SECONDS = 15
+
+    def open_sse(self, status=200):
+        """Send SSE headers once; later writers reuse the open stream."""
+        if self.sse_open:
+            return
+        self.send_response(status)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.sse_open = True
+
+    def sse_error(self, message):
+        try:
+            self.wfile.write(b"data: " + json.dumps({"error": {"message": message}}).encode()
+                             + b"\n\ndata: [DONE]\n\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+
+    def heartbeat(self, body):
+        """While a long worker turn runs, keep a streaming client alive with
+        empty-delta chunks (clients drop silent streams, e.g. Hermes after 180s,
+        and would retry -- re-running the whole worker task)."""
+        handler = self
+
+        class _Beat:
+            def __enter__(self):
+                self.stop = threading.Event()
+                self.thread = None
+                if not body.get("stream"):
+                    return self
+                handler.open_sse()
+                chunk = {"id": "chatcmpl-jev-" + uuid.uuid4().hex, "object": "chat.completion.chunk",
+                         "created": int(time.time()), "model": "auto",
+                         "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}
+                data = b"data: " + json.dumps(chunk).encode() + b"\n\n"
+
+                def run():
+                    while not self.stop.wait(handler.HEARTBEAT_SECONDS):
+                        try:
+                            handler.wfile.write(data)
+                            handler.wfile.flush()
+                        except OSError:
+                            return
+                self.thread = threading.Thread(target=run, daemon=True)
+                self.thread.start()
+                return self
+
+            def __exit__(self, *exc):
+                self.stop.set()
+                if self.thread is not None:
+                    self.thread.join()
+                return False
+        return _Beat()
 
     def log_message(self, fmt, *args):
         LOG.info(fmt, *args)

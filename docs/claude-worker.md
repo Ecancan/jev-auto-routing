@@ -21,14 +21,17 @@ No OAuth token is read or forwarded. Delegated tool schemas from the harness are
   "permission_mode": "acceptEdits",
   "allowed_tools": ["Read","Glob","Grep","Edit","Write","Bash(git:*)"],
   "disallowed_tools": ["Bash(sudo:*)","Bash(ssh:*)"],
-  "max_turns": 25, "timeout_seconds": 540, "model": ""
+  "max_turns": 25, "timeout_seconds": 3600, "model": ""
 }
 ```
 
 Failover: the original Jev/pool choice and remaining candidates form the chain; a
 worker error (401/429/timeout/any) walks it exactly like other subscriptions.
-Limits: buffered reply (no streaming while Claude works), keep `timeout_seconds`
-below the harness HTTP timeout; the worker can touch anything the service user can,
+Long tasks: for streaming requests the proxy opens the SSE stream immediately and sends
+an empty-delta heartbeat chunk every 15 s while Claude works, so clients that drop silent
+streams (Hermes: 180 s stale detector -> retry = duplicate worker run; OpenCode request
+timeout) stay connected. `timeout_seconds` (default 3600) is then the only limit.
+Non-streaming clients get no heartbeat and need their own HTTP timeout above it; the worker can touch anything the service user can,
 so keep the tool allow-list tight.
 Tests: `tests/test_claude_worker.py` (fake binary).
 
@@ -40,7 +43,7 @@ The central VM runs the worker with unrestricted tools:
 "claude_worker": {"enabled": true, "workdir": "/home/hermes/claude-workspace",
   "workloads": ["coding", "agentic"], "min_difficulty": "medium",
   "permission_mode": "bypassPermissions", "allowed_tools": [], "disallowed_tools": [],
-  "max_turns": 40, "timeout_seconds": 540}
+  "max_turns": 40, "timeout_seconds": 3600}
 ```
 
 Empty tool lists mean no `--allowedTools`/`--disallowedTools` flags. With
@@ -53,3 +56,13 @@ Live verification (2026-12-09): coding/moderate prompts -> `provider=claude-code
 an unrelated simple prompt in the same conversation re-routed to another
 subscription; the next coding prompt resumed the same Claude session.
 Failover rows now carry `model_reason=failover_from_<provider>`.
+
+## Disconnects and retries
+
+The worker runs to completion even if the client disconnects. Results are kept in
+memory for 6 h keyed by router session + exact message list: an identical retry
+(Hermes auto-retry, or the user re-sending) attaches to the running job or gets the
+finished answer immediately, without re-running Claude. Errors are not cached.
+The proxy cannot push into a harness session by itself (requests carry no harness
+session id and `hermes send` only targets messaging platforms), so retry-delivery
+is the mechanism.

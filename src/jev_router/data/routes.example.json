@@ -107,7 +107,7 @@
       "Bash(ssh:*)"
     ],
     "max_turns": 25,
-    "timeout_seconds": 540,
+    "timeout_seconds": 3600,
     "model": ""
   }
 }

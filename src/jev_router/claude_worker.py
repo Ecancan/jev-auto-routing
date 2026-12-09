@@ -18,6 +18,7 @@ Design rules
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -41,7 +42,7 @@ DEFAULTS = {
                       "Bash(git:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(python3:*)"],
     "disallowed_tools": ["Bash(sudo:*)", "Bash(ssh:*)", "Bash(rm -rf:*)"],
     "max_turns": 25,
-    "timeout_seconds": 540,
+    "timeout_seconds": 3600,     # streaming clients stay alive via proxy heartbeats
     "workloads": ["coding", "agentic"],   # Jev workloads delegated to the worker
     "min_difficulty": "medium",           # simple|medium|hard
     "max_transcript_chars": 24000,
@@ -164,7 +165,49 @@ def _classify(text):
     return None
 
 
+_JOBS = {}            # request key -> {"done": Event, "result": dict|None, "error": exc|None, "ts": float}
+_JOBS_LOCK = threading.Lock()
+JOB_TTL = 6 * 3600
+
+
+def _job_key(body, sid):
+    msgs = json.dumps(body.get("messages") or [], sort_keys=True, ensure_ascii=False)
+    return sid + ":" + hashlib.sha256(msgs.encode()).hexdigest()
+
+
 def complete(body, model, sid, cfg):
+    """Idempotent worker turn. The worker keeps running when the client
+    disconnects; an identical retry (same session + same messages) attaches to
+    the running job or receives the finished result instead of re-running
+    Claude. Failures are not cached, so a retry after an error runs again."""
+    key = _job_key(body, sid)
+    now = time.time()
+    with _JOBS_LOCK:
+        for k in [k for k, j in _JOBS.items() if j["done"].is_set() and now - j["ts"] > JOB_TTL]:
+            _JOBS.pop(k, None)
+        job = _JOBS.get(key)
+        owner = job is None
+        if owner:
+            job = _JOBS[key] = {"done": threading.Event(), "result": None, "error": None, "ts": now}
+    if not owner:
+        job["done"].wait(float(config(cfg)["timeout_seconds"]) + 60)
+        if job["result"] is not None:
+            return {**job["result"], "id": "chatcmpl-jev-" + uuid.uuid4().hex}
+        raise job["error"] or ClaudeWorkerError("claude worker job did not finish", 504)
+    try:
+        job["result"] = _run(body, model, sid, cfg)
+        return job["result"]
+    except Exception as exc:
+        job["error"] = exc
+        with _JOBS_LOCK:
+            _JOBS.pop(key, None)
+        raise
+    finally:
+        job["ts"] = time.time()
+        job["done"].set()
+
+
+def _run(body, model, sid, cfg):
     """Run one Claude Code turn and return an OpenAI-compatible completion dict."""
     wcfg = config(cfg)
     if not wcfg["enabled"]:

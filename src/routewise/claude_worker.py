@@ -58,9 +58,11 @@ _BINARY_ERRORS = {"not logged in": 401, "please run /login": 401, "invalid api k
 class ClaudeWorkerError(RuntimeError):
     """Safe-to-log failure; ``status_code`` mirrors HTTP semantics for failover."""
 
-    def __init__(self, message, status_code=None):
+    def __init__(self, message, status_code=None, detail=None):
         super().__init__(message)
         self.status_code = status_code
+        # Operator-only diagnostics (dashboard Activity -> Details); str(exc) stays text-free.
+        self.detail = detail
 
 
 def config(cfg):
@@ -248,9 +250,9 @@ def _run(body, model, sid, cfg):
         proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=workdir, env=env,
                               timeout=float(wcfg["timeout_seconds"]))
     except subprocess.TimeoutExpired:
-        raise ClaudeWorkerError("claude worker timed out", 504) from None
-    except OSError:
-        raise ClaudeWorkerError("claude worker could not start", 503) from None
+        raise ClaudeWorkerError("claude worker timed out after %ss" % int(float(wcfg["timeout_seconds"])), 504) from None
+    except OSError as exc:
+        raise ClaudeWorkerError("claude worker could not start (%s)" % type(exc).__name__, 503) from None
 
     data, limits = _parse_stream(proc.stdout or "")
     if limits:
@@ -261,7 +263,8 @@ def _run(body, model, sid, cfg):
         code = _classify(str(data.get("result", "")) + (proc.stderr or ""))
         if code is None and limits and limits.get("status") == "rejected":
             code = 429
-        raise ClaudeWorkerError("claude worker failed (status %s)" % (code or 502), code or 502)
+        raise ClaudeWorkerError("claude worker failed (status %s)" % (code or 502), code or 502,
+                                detail=failure_summary(proc.returncode, data, proc.stderr, code or 502, limits))
 
     session = data.get("session_id") or resume
     result = data["result"][: int(wcfg["max_result_chars"])]
@@ -281,6 +284,30 @@ def _run(body, model, sid, cfg):
                          "finish_reason": "stop"}],
             "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
                       "total_tokens": prompt_tokens + completion_tokens}}
+
+
+def failure_summary(returncode, data, stderr, code, limits=None):
+    """Diagnostic one-liner for a failed run (shown in the dashboard Activity view).
+
+    Built from Claude Code's own result metadata (subtype, terminal reason, the
+    error text it reports when ``is_error``) and the tail of stderr. Tool output
+    and the assistant's normal answer text are never included."""
+    parts = ["claude worker failed (status %s, exit %s)" % (code, returncode)]
+    for key in ("subtype", "terminal_reason", "stop_reason"):
+        if data.get(key):
+            parts.append("%s=%s" % (key, data[key]))
+    if data.get("num_turns") is not None:
+        parts.append("turns=%s" % data["num_turns"])
+    if limits and limits.get("status") and limits.get("status") != "allowed":
+        parts.append("rate_limit=%s" % limits["status"])
+    if data.get("is_error") and isinstance(data.get("result"), str) and data["result"].strip():
+        parts.append("error: " + " ".join(data["result"].split())[:400])
+    elif not data:
+        parts.append("no result event in Claude Code output")
+    tail = " ".join((stderr or "").split())[-400:]
+    if tail:
+        parts.append("stderr: " + tail)
+    return "; ".join(parts)
 
 
 # ------------------------------------------------------------ quota windows

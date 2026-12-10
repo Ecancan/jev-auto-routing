@@ -54,6 +54,10 @@ export interface RecentEvent {
   client_harness?: string
   client_version?: string
   client_address?: string
+  // Failure diagnostics (inference errors only); '' / null on older rows.
+  error_class?: string
+  error_detail?: string
+  latency_ms?: number | null
 }
 
 export interface Facet {

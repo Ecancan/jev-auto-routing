@@ -10,6 +10,7 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import logging
 import os
 from pathlib import Path
@@ -94,6 +95,40 @@ def error_class(exc):
     if isinstance(exc, (urllib.error.URLError, ConnectionError)) or "connection" in name:
         return "connection"
     return "internal"
+
+
+_SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]+|[A-Za-z0-9_\-]{40,})")
+
+
+def scrub(text, limit=1000):
+    """One-line, secret-scrubbed, bounded text for the local ledger/dashboard."""
+    text = " ".join(str(text or "").split())
+    return _SECRET_RE.sub("[redacted]", text)[:limit]
+
+
+def error_detail(exc, failover_to=None):
+    """Human-readable failure detail for the Activity view.
+
+    Exception type, HTTP-like status and the exception's own message (plus an
+    upstream JSON error message when the HTTP error carries one), scrubbed of
+    anything token-shaped. Prompt/completion text is never part of it."""
+    code = _status_code(exc)
+    text = type(exc).__name__ + (" (HTTP %s)" % code if code else "")
+    message = getattr(exc, "detail", None) or str(exc)
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            raw = exc.read(2000).decode("utf-8", "replace")
+            upstream = json.loads(raw).get("error") if raw.strip().startswith("{") else None
+            upstream = upstream.get("message") if isinstance(upstream, dict) else upstream
+            if upstream:
+                message = "%s; upstream: %s" % (message, upstream)
+        except Exception:  # detail is best effort
+            pass
+    if message and message != "None":
+        text += ": " + message
+    if failover_to:
+        text += " -> failed over to " + failover_to
+    return scrub(text)
 
 
 def _elapsed_ms(started):
@@ -278,6 +313,43 @@ def pool_credential(cfg, provider):
     return provider
 
 
+CLAUDE_POOL_PROVIDER = "anthropic"
+
+
+def claude_worker_ready(cfg):
+    """True when the unmodified Claude Code binary can serve Claude rows."""
+    wcfg = claude_worker.config(cfg)
+    return bool(wcfg.get("enabled")) and claude_worker.binary_path(wcfg) is not None
+
+
+def claude_pool_ok(cfg, decision, tools_required):
+    """May an `anthropic` pool row be chosen for this prompt?
+
+    Routewise never relays Claude subscription credentials (claude_subscription
+    fails closed), so a Claude row is only usable through the Claude Code
+    worker. The worker answers with text and runs its own tools on this host,
+    so a harness request that carries tool schemas only goes to Claude when
+    the worker policy (workloads / min_difficulty) would delegate it anyway, or
+    when `claude_worker.pool_with_tools` is set."""
+    if not claude_worker_ready(cfg):
+        return False
+    if not tools_required or claude_worker.config(cfg).get("pool_with_tools"):
+        return True
+    return claude_worker.wants(cfg, {**decision, "route": "subscription", "provider": CLAUDE_POOL_PROVIDER})
+
+
+def via_worker(entry):
+    """Map an `anthropic` candidate onto the Claude Code worker transport."""
+    if isinstance(entry, dict) and entry.get("provider") == CLAUDE_POOL_PROVIDER:
+        return {**entry, "provider": claude_worker.PROVIDER}
+    return entry
+
+
+def pool_provider(provider):
+    """Ledger provider -> pool subscription it consumes (Claude Code is the Claude plan)."""
+    return CLAUDE_POOL_PROVIDER if provider == claude_worker.PROVIDER else provider
+
+
 def matrix_path(cfg):
     override = (cfg.get("pool") or {}).get("matrix")
     return Path(override) if override and os.path.isabs(override) else paths.matrix_json()
@@ -315,6 +387,11 @@ def real_limits(ttl=120, providers=None):
     for provider in providers:
         try:
             if provider == "anthropic":
+                # The Claude Code worker reports the plan's real windows on every run.
+                observed = claude_worker.last_limits()
+                if observed:
+                    data[provider] = observed
+                    continue
                 usage = claude_usage.fetch_oauth_usage()
                 if usage is not None:
                     wins = [w for w in usage.get("windows", [])
@@ -359,21 +436,29 @@ def real_limits(ttl=120, providers=None):
     return data
 
 
-def pool_select(prompt, decision, cfg, key, usage_sink=None):
+def pool_select(prompt, decision, cfg, key, usage_sink=None, tools_required=False):
     """Rank the whole pool, let Jev choose from a diverse shortlist, return
     (chosen Candidate, reason, ordered failover list of dicts, summary str) or None."""
     rows = matrix_rows(cfg)
     now = time.time()
     s = pool.settings(cfg)
     try:
-        usage = ledger.usage_rows(now - 86400)
+        usage = [(ts, pool_provider(p), m, i, o) for ts, p, m, i, o in ledger.usage_rows(now - 86400)]
     except (OSError, sqlite3.Error):
         usage = []
     shares = pool.usage_shares(usage, rows, now, prior=s["share_prior_tokens"], providers=s["target_share"])
     health = auth_health.load()
+    claude_ok = claude_pool_ok(cfg, decision, tools_required)
+
+    def available(p):
+        if p == CLAUDE_POOL_PROVIDER:
+            # Served by the Claude Code worker: its own failures bench the Claude plan.
+            return claude_ok and auth_health.is_available(pool_credential(cfg, claude_worker.PROVIDER), health) \
+                and auth_health.is_available(pool_credential(cfg, p), health)
+        return auth_health.is_available(pool_credential(cfg, p), health)
     ranked = pool.rank(decision.get("workload", "general"), decision.get("difficulty", "moderate"), rows, cfg,
                        shares=shares, limits=real_limits(providers=tuple(s["target_share"])),
-                       available=lambda p: auth_health.is_available(pool_credential(cfg, p), health), now=now)
+                       available=available, now=now)
     if not ranked:
         return None
     short = pool.shortlist(ranked, cfg)
@@ -388,7 +473,7 @@ def pool_select(prompt, decision, cfg, key, usage_sink=None):
             instructions=POOL_INSTRUCTIONS)
     chosen = next((c for c in short if ident(c) == picked), short[0])
     pool.remember(chosen.provider, chosen.model)
-    failover = [chosen.as_dict()] + [c.as_dict() for c in ranked if c is not chosen][:15]
+    failover = [via_worker(chosen.as_dict())] + [via_worker(c.as_dict()) for c in ranked if c is not chosen][:15]
     day = shares.get(86400, {})
     summary = " ".join(f"{p.split('-')[0]}={day.get(p, 0):.0%}" for p in s["target_share"])
     return chosen, reason, failover, summary
@@ -440,12 +525,14 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, tur
         # tool-call continuations of the same prompt returned the prior decision above.
         selected = None
         try:
-            selected = pool_select(latest, decision, cfg, key, usage_sink=sink_with_capture)
+            selected = pool_select(latest, decision, cfg, key, usage_sink=sink_with_capture,
+                                   tools_required=bool(body.get("tools")))
         except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
             LOG.warning("pool selection failed (%s); using legacy routing", type(exc).__name__)
         if selected is not None:
             chosen, model_reason, failover, summary = selected
-            decision.update(route="subscription", provider=chosen.provider, model=chosen.model,
+            decision.update(route="subscription", provider=via_worker({"provider": chosen.provider})["provider"],
+                            model=chosen.model,
                             model_reason=model_reason, alternatives=failover, pool_shares=summary,
                             pool_score=round(chosen.score, 3))
             state[sid]["route"] = "subscription"
@@ -828,6 +915,9 @@ class Handler(BaseHTTPRequestHandler):
         candidates = candidates if isinstance(candidates, list) else [candidates]
         tried = set()
         while True:
+            if decision["provider"] == CLAUDE_POOL_PROVIDER and claude_worker_ready(self.cfg):
+                # Claude is only reachable through the Claude Code binary (see claude_subscription).
+                decision = {**decision, "provider": claude_worker.PROVIDER}
             provider, model = decision["provider"], decision["model"]
             started = time.monotonic()
             try:
@@ -840,13 +930,22 @@ class Handler(BaseHTTPRequestHandler):
                     completion = subscription_completion(provider, model, body)
                 payload = subscription_payload(completion)
             except Exception as exc:
+                code = _status_code(exc)
+                tried.add(provider)
+                if pool_provider(provider) == CLAUDE_POOL_PROVIDER:
+                    tried.update((CLAUDE_POOL_PROVIDER, claude_worker.PROVIDER))
+                remaining = [c for c in candidates if c["provider"] not in tried]
+                if remaining:
+                    target = "%s/%s" % (remaining[0]["provider"], remaining[0]["model"])
+                else:
+                    budget = self.cfg["routes"]["budget"]
+                    target = "budget route (%s)" % ("free OpenRouter model" if self.cfg.get("fallback_free_only", False)
+                                                    else "%s/%s" % (budget["provider"], budget["model"]))
                 record_event(sid, "inference", provider, model, decision.get("workload", "general"), "error",
                              decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
                              None, "subscription", turn_id=turn_id,
-                             error_class=error_class(exc), latency_ms=_elapsed_ms(started))
-                code = _status_code(exc)
-                tried.add(provider)
-                remaining = [c for c in candidates if c["provider"] not in tried]
+                             error_class=error_class(exc), latency_ms=_elapsed_ms(started),
+                             error_detail=error_detail(exc, failover_to=target))
                 if code in QUOTA_STATUS_CODES:
                     # A specific, recognizable quota/auth signal: remember it so the *next*
                     # request skips this credential too, until the provider's own reset hint.
@@ -942,7 +1041,7 @@ class Handler(BaseHTTPRequestHandler):
                 decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
                 usage, "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported",
                 turn_id=turn_id, error_class="stream_interrupted" if started else error_class(exc),
-                latency_ms=_elapsed_ms(t0))
+                latency_ms=_elapsed_ms(t0), error_detail=error_detail(exc))
             code = exc.code if isinstance(exc, urllib.error.HTTPError) else 502
             LOG.warning("OpenRouter failed (%s)", type(exc).__name__)
             if not started:

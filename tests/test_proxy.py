@@ -138,7 +138,7 @@ class PoolProxyTests(unittest.TestCase):
         pool._RECENT.clear()
         base = router.read_config()
         # Machine-independent: the fixture matrix uses these three providers whatever routes.json says.
-        self.cfg = {**base, "routing_mode": "subscription_pool",
+        self.cfg = {**base, "routing_mode": "subscription_pool", "claude_worker": {"enabled": False},
                     "pool": {**(base.get("pool") or {}), "target_share": {
                         "openai-codex": 1 / 3, "anthropic": 1 / 3, "opencode-console": 1 / 3}}}
         self.resolve = lambda prompt, sid, cfg, state, key, **kw: (
@@ -198,9 +198,14 @@ class PoolProxyTests(unittest.TestCase):
         self.assertEqual(decision["provider"], "openrouter")
         self.assertEqual(decision["reason"], "all_subscriptions_unavailable")
 
+    def _worker_cfg(self, **extra):
+        return {**self.cfg, "claude_worker": {"enabled": True, "binary": "/bin/true", **extra}}
+
     def test_failover_moves_to_a_different_subscription(self):
+        """A Claude row runs on the Claude Code worker; its quota error benches the
+        worker credential, skips the other Claude rows and records why."""
         handler = proxy.Handler.__new__(proxy.Handler)
-        handler.cfg = self.cfg
+        handler.cfg = self._worker_cfg()
         decision = {"route": "subscription", "provider": "anthropic", "model": "claude-a", "reason": "jev",
                     "workload": "coding", "alternatives": [
                         {"provider": "anthropic", "model": "claude-a"},
@@ -217,20 +222,60 @@ class PoolProxyTests(unittest.TestCase):
         from types import SimpleNamespace as N
         ok = N(choices=[N(message=N(content="done", tool_calls=None), finish_reason="stop")],
                usage=N(prompt_tokens=1, completion_tokens=1, total_tokens=2))
-        calls = []
+        worker_calls, calls = [], []
 
         def complete(provider, model, _body):
             calls.append((provider, model))
-            if provider == "anthropic":
-                raise Limited()
             return ok
         with patch.object(proxy, "subscription_completion", side_effect=complete), \
-             patch.object(proxy, "record_event"), \
+             patch.object(proxy.claude_worker, "complete",
+                          side_effect=lambda b, m, s, c: worker_calls.append(m) or (_ for _ in ()).throw(Limited())), \
+             patch.object(proxy, "record_event") as record, \
              patch.object(proxy.auth_health, "record_failure") as failure:
             payload = handler.run_subscription(body, decision, "sid")
         self.assertEqual(payload["choices"][0]["message"]["content"], "done")
-        self.assertEqual(calls, [("anthropic", "claude-a"), ("opencode-console", "opencode-go/oc-a")])
-        failure.assert_called_once_with("anthropic", backoff=2 * 3600 + 5 * 60)
+        self.assertEqual(worker_calls, ["claude-a"])
+        self.assertEqual(calls, [("opencode-console", "opencode-go/oc-a")])
+        failure.assert_called_once_with("claude-code", backoff=2 * 3600 + 5 * 60)
+        error = record.call_args_list[0]
+        self.assertEqual(error.args[2], "claude-code")
+        self.assertIn("usage limit reached", error.kwargs["error_detail"])
+        self.assertIn("failed over to opencode-console/opencode-go/oc-a", error.kwargs["error_detail"])
+
+    def test_claude_rows_never_hit_the_unsupported_stub_without_a_worker(self):
+        """No worker: Claude rows are not offered by the pool at all."""
+        body = {"messages": [{"role": "user", "content": "write a poem"}]}
+        with self._patches([], picked="anthropic::claude-a"):
+            decision = proxy.choose_route(body, {}, {}, self.cfg, "key", sid="s5")
+        self.assertNotEqual(decision["provider"], "anthropic")
+        self.assertNotIn("anthropic", [a["provider"] for a in decision["alternatives"]])
+
+    def test_claude_pick_is_served_by_claude_code_with_the_chosen_model(self):
+        body = {"messages": [{"role": "user", "content": "write a poem"}]}
+        with self._patches([], picked="anthropic::claude-a"):
+            decision = proxy.choose_route(body, {}, {}, self._worker_cfg(), "key", sid="s6")
+        self.assertEqual((decision["provider"], decision["model"]), ("claude-code", "claude-a"))
+        self.assertNotIn("anthropic", [a["provider"] for a in decision["alternatives"]])
+
+    def test_tool_requests_only_reach_claude_when_the_worker_policy_delegates(self):
+        light = {**self.resolve("x", "s", {}, {}, "k")}
+        cfg = self._worker_cfg(workloads=["coding"], min_difficulty="hard")
+        self.assertFalse(proxy.claude_pool_ok(cfg, {**light, "workload": "general"}, tools_required=True))
+        self.assertTrue(proxy.claude_pool_ok(cfg, {**light, "workload": "coding", "difficulty": "hard"},
+                                             tools_required=True))
+        self.assertTrue(proxy.claude_pool_ok(cfg, {**light, "workload": "general"}, tools_required=False))
+        self.assertTrue(proxy.claude_pool_ok(self._worker_cfg(pool_with_tools=True),
+                                             {**light, "workload": "general"}, tools_required=True))
+
+    def test_claude_code_usage_counts_toward_the_claude_share(self):
+        import time as _t
+        now = _t.time()
+        heavy_claude = [(now - 60, "claude-code", "claude-a", 200000, 20000)] * 5
+        body = {"messages": [{"role": "user", "content": "refactor this module"}]}
+        with self._patches(heavy_claude, picked=None):
+            decision = proxy.choose_route(body, {}, {}, self._worker_cfg(), "key", sid="s7")
+        self.assertIn("anthropic=", decision["pool_shares"])
+        self.assertNotIn("anthropic=0%", decision["pool_shares"])
 
 
 class OpenCodeTransportTests(unittest.TestCase):

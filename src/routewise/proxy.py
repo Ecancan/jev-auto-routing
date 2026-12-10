@@ -1004,14 +1004,14 @@ class Handler(BaseHTTPRequestHandler):
                 # request right now: move on rather than fail the user's turn.
                 if remaining:
                     LOG.warning("Subscription %s failed (%s: %s); trying next candidate",
-                                provider, type(exc).__name__, code)
+                                provider, type(exc).__name__, code if code is not None else str(exc)[:200])
                     next_candidate = remaining[0]
                     decision = {**decision, "provider": next_candidate["provider"], "model": next_candidate["model"],
                                 "reason": "quota_exhausted_failover",
                                 "model_reason": "failover_from_" + provider}
                     continue
                 LOG.warning("All subscription credentials exhausted/failed (%s: %s); degrading to budget route",
-                            type(exc).__name__, code)
+                            type(exc).__name__, code if code is not None else str(exc)[:200])
                 if self.cfg.get("fallback_free_only", False):
                     decision = free_fallback(body, decision, self.cfg, self.key)
                 else:

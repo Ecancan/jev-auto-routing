@@ -24,6 +24,7 @@ import sqlite3
 import threading
 
 from . import auth_health, catalog, claude_worker, clients, ledger, management, matrix_refresh, paths, pool, router
+from .evolution import live as evolution_live
 
 LOG = logging.getLogger("routewise.proxy")
 MAX_REQUEST = 16 * 1024 * 1024
@@ -75,6 +76,52 @@ def _status_code(exc):
     response = getattr(exc, "response", None)
     value = getattr(response, "status_code", None) if response is not None else None
     return value if isinstance(value, int) else None
+
+def error_class(exc):
+    """Coarse reliability bucket for a failed upstream call (never message text).
+
+    quota/auth/timeout/connection are availability problems, not answer quality."""
+    code = _status_code(exc)
+    name = type(exc).__name__.lower()
+    if code in (402, 429) or "ratelimit" in name or "quota" in name:
+        return "quota"
+    if code in (401, 403) or "auth" in name or "permission" in name:
+        return "auth"
+    if isinstance(exc, TimeoutError) or "timeout" in name:
+        return "timeout"
+    if isinstance(code, int):
+        return "upstream_5xx" if code >= 500 else "upstream_http"
+    if isinstance(exc, (urllib.error.URLError, ConnectionError)) or "connection" in name:
+        return "connection"
+    return "internal"
+
+
+def _elapsed_ms(started):
+    return int((time.monotonic() - started) * 1000)
+
+
+def live_observe(sid, messages, cfg):
+    """Label the session's previous answer from this request's new user message (if any)."""
+    if not evolution_live.enabled(cfg):
+        return None
+    try:
+        last_user = next((user_text(m) for m in reversed(messages) if m.get("role") == "user"), "")
+        signal = messages[-1].get("role") == "user" and bool(last_user.strip()) and is_failure_signal(last_user)
+        return evolution_live.observe_request(sid, messages, failure_signal=signal)
+    except Exception as exc:  # evaluation must never block a reply
+        LOG.warning("live evaluation unavailable: %s", type(exc).__name__)
+        return None
+
+
+def live_delivered(sid, ctx, provider, model, workload, latency_ms):
+    if not ctx:
+        return
+    try:
+        evolution_live.turn_delivered(sid, ctx, provider=provider, model=model, workload=workload,
+                                      latency_ms=latency_ms)
+    except Exception as exc:
+        LOG.warning("live evaluation unavailable: %s", type(exc).__name__)
+
 
 def record_event(*args, **kwargs):
     """Telemetry must never prevent a model reply."""
@@ -746,6 +793,7 @@ class Handler(BaseHTTPRequestHandler):
             turn_id = (self.headers.get("X-Routewise-Turn", "") or self.headers.get("X-Jev-Turn", "") or "")[:200] or uuid.uuid4().hex
             if any(not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user", "assistant", "tool", "function") for m in body["messages"]):
                 return self.send_json(400, {"error": {"message": "invalid message structure"}})
+            self.eval_ctx = live_observe(sid, body["messages"], self.cfg)
             with management.LOCK:
                 # Lazy matrix refresh: a stale (>24h) matrix is rebuilt in the
                 # background before this prompt is routed; routing itself never
@@ -781,6 +829,7 @@ class Handler(BaseHTTPRequestHandler):
         tried = set()
         while True:
             provider, model = decision["provider"], decision["model"]
+            started = time.monotonic()
             try:
                 if provider == claude_worker.PROVIDER:
                     with self.heartbeat(body):
@@ -793,7 +842,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 record_event(sid, "inference", provider, model, decision.get("workload", "general"), "error",
                              decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
-                             None, "subscription", turn_id=turn_id)
+                             None, "subscription", turn_id=turn_id,
+                             error_class=error_class(exc), latency_ms=_elapsed_ms(started))
                 code = _status_code(exc)
                 tried.add(provider)
                 remaining = [c for c in candidates if c["provider"] not in tried]
@@ -824,14 +874,17 @@ class Handler(BaseHTTPRequestHandler):
                                 "model": budget["model"], "reason": "all_subscriptions_exhausted"}
                 self.openrouter(body, decision, sid, turn_id)
                 return None
+            latency = _elapsed_ms(started)
             record_event(sid, "inference", provider, model, decision.get("workload", "general"), "complete",
                          decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
-                         payload["usage"], "subscription", turn_id=turn_id)
+                         payload["usage"], "subscription", turn_id=turn_id, latency_ms=latency)
+            live_delivered(sid, self.eval_ctx, provider, model, decision.get("workload", "general"), latency)
             return payload
 
     def openrouter(self, body, decision, sid, turn_id=''):
         model = decision["model"]
         started = False
+        t0 = time.monotonic()
         usage = None
         try:
             key = self.key
@@ -873,11 +926,14 @@ class Handler(BaseHTTPRequestHandler):
                     payload = json.load(upstream)
                     usage = payload.get("usage")
                     payload["model"] = "auto"
+                latency = _elapsed_ms(t0)
                 record_event(sid, "inference", decision["provider"], model,
                     decision.get("workload", "general"), "complete",
                     decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
                     usage, "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported",
-                    turn_id=turn_id)
+                    turn_id=turn_id, latency_ms=latency)
+                live_delivered(sid, self.eval_ctx, decision["provider"], model,
+                               decision.get("workload", "general"), latency)
                 if not body.get("stream"):
                     return self.send_json(200, payload)
         except Exception as exc:
@@ -885,7 +941,8 @@ class Handler(BaseHTTPRequestHandler):
                 decision.get("workload", "general"), "error",
                 decision.get("reason", ""), decision.get("model_reason", ""), decision["route"],
                 usage, "reported" if isinstance(usage, dict) and usage.get("cost") is not None else "unreported",
-                turn_id=turn_id)
+                turn_id=turn_id, error_class="stream_interrupted" if started else error_class(exc),
+                latency_ms=_elapsed_ms(t0))
             code = exc.code if isinstance(exc, urllib.error.HTTPError) else 502
             LOG.warning("OpenRouter failed (%s)", type(exc).__name__)
             if not started:
@@ -903,6 +960,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     sse_open = False
+    eval_ctx = None
     HEARTBEAT_SECONDS = 15
 
     def open_sse(self, status=200):

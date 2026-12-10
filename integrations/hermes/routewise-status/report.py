@@ -1,7 +1,8 @@
 """Read-only Routewise usage report for the /routewise command.
 
-Talks only to the Routewise server (``/api/usage`` and ``/api/limits``); no
-model call, no prompt data, no mutation. Missing data is reported as
+Talks only to the Routewise server (``/api/usage``, ``/api/limits`` and, for
+``/routewise good|bad``, ``/api/feedback``); no model call, no prompt data. The
+only write is the explicit verdict on the last delivered answer. Missing data is reported as
 unavailable/unknown, never as zero usage.
 
 Configuration (first match wins):
@@ -19,7 +20,9 @@ from pathlib import Path
 
 TIMEOUT = 8
 HELP = ("/routewise (son 24s) · /routewise 7d · /routewise 12h · /routewise models "
-        "(en çok kullanılan 8 model) · /routewise limits · /routewise help")
+        "(en çok kullanılan 8 model) · /routewise limits · /routewise good|bad "
+        "(son yanıtı değerlendir) · /routewise help")
+FEEDBACK_ARGS = {"good": "good", "iyi": "good", "+": "good", "bad": "bad", "kötü": "bad", "kotu": "bad", "-": "bad"}
 
 
 def _home() -> Path:
@@ -59,6 +62,30 @@ def _get(url, token, path, opener=urllib.request.urlopen):
                                                       "User-Agent": "routewise-status/1.0"})
     with opener(req, timeout=TIMEOUT) as response:
         return json.load(response)
+
+
+def _post(url, token, path, payload, opener=urllib.request.urlopen):
+    req = urllib.request.Request(url + path, data=json.dumps(payload).encode(), method="POST",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                                          "User-Agent": "routewise-status/1.0"})
+    with opener(req, timeout=TIMEOUT) as response:
+        return json.load(response)
+
+
+def feedback(verdict, url, token, opener=urllib.request.urlopen, session=""):
+    payload = {"verdict": verdict}
+    if session:
+        payload["session"] = session
+    try:
+        result = _post(url, token, "/api/feedback", payload, opener)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "Değerlendirilecek bir yanıt bulunamadı (Routewise henüz yanıt teslim etmedi)."
+        return f"Routewise sunucusu hata döndürdü (HTTP {exc.code})."
+    except (OSError, ValueError):
+        return "Routewise sunucusuna ulaşılamadı."
+    word = "olumlu" if verdict == "good" else "olumsuz"
+    return f"Kaydedildi: {result.get('provider', '?')}/{result.get('model', '?')} yanıtı {word} işaretlendi."
 
 
 def _tok(n):
@@ -134,6 +161,8 @@ def build(arg: str = "", opener=urllib.request.urlopen) -> str:
     if not url or not token:
         return ("Routewise ayarı eksik: ROUTEWISE_STATUS_URL (veya $HERMES_HOME/routewise-status.json) "
                 "ve ROUTEWISE_REMOTE_API_KEY gerekli.")
+    if arg in FEEDBACK_ARGS:
+        return feedback(FEEDBACK_ARGS[arg], url, token, opener)
     try:
         # "models"/"limits" (older spellings "modeller"/"limitler" still accepted)
         if arg.startswith("limit"):

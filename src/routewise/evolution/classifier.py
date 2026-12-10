@@ -178,3 +178,58 @@ def classify_first_answer(messages: Iterable[str]) -> ClassificationResult:
         # Everything was excluded (quotes, tool output, duplicates) or blank.
         return ClassificationResult("unknown", positive_reasoning, "no_admissible_signal")
     return ClassificationResult(label, positive_reasoning, reason_code)
+
+
+# -- live, single-message reaction (docs/evolution/live-evaluation-plan.md) ------
+
+LIVE_RUBRIC_VERSION = "live-v1"
+
+# label -> credit toward the previous turn's acceptance score. ``None`` means
+# "no verdict": the turn is recorded but excluded from acceptance rates.
+REACTION_CREDIT = {
+    "accepted": 1.0,      # explicit endorsement
+    "weak_accept": 0.5,   # user moved on to a new request without complaint
+    "rejected": 0.0,      # explicit correction / failure signal / /routewise bad
+    "continued": None,    # "devam"/"continue": same task, nothing proven yet
+    "abstain": None,      # ambiguous reference
+}
+
+
+@dataclass(frozen=True)
+class Reaction:
+    label: str
+    positive_reasoning: bool
+    reason_code: str
+    new_task: bool          # True when this message starts a new task (topic change)
+    rubric_version: str = LIVE_RUBRIC_VERSION
+
+    @property
+    def credit(self):
+        return REACTION_CREDIT.get(self.label)
+
+
+def classify_reaction(message: str) -> Reaction | None:
+    """Label the PREVIOUS delivered turn from the user's next message alone.
+
+    Returns None when the message carries nothing admissible (blank, quoted
+    history, tool output) -- the caller then leaves the previous turn pending.
+    Topic change (a request with no accept/reject signal) is a weak accept and
+    opens a new task; accept also closes the task so the next message starts one.
+    """
+    if not isinstance(message, str):
+        return None
+    msg = message.strip()
+    if _is_excluded(msg):
+        return None
+    kind = _classify_message(msg)
+    if kind == "ambiguous":
+        return Reaction("abstain", False, "ambiguous_reference", new_task=False)
+    if kind == "reasoning_praise_and_reject":
+        return Reaction("rejected", True, "reasoning_praised_but_result_rejected", new_task=False)
+    if kind == "reject":
+        return Reaction("rejected", False, "explicit_correction_requested", new_task=False)
+    if kind in ("accept", "reasoning_praise"):
+        return Reaction("accepted", kind == "reasoning_praise", "explicit_endorsement", new_task=True)
+    if kind == "continue":
+        return Reaction("continued", False, "continue_same_task", new_task=False)
+    return Reaction("weak_accept", False, "moved_on_without_complaint", new_task=True)

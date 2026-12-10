@@ -14,7 +14,7 @@ import { Panel } from '@/components/app/Panel'
 import { SaveBar } from '@/components/app/SaveBar'
 import { useConfigEditor } from '@/state/config-context'
 
-const KEYS = ['claude_worker'] as const satisfies readonly (keyof RouterConfig)[]
+const KEYS = ['claude_worker', 'anthropic_direct'] as const satisfies readonly (keyof RouterConfig)[]
 const WORKLOADS = ['coding', 'agentic', 'science', 'engineering', 'multilingual', 'finance', 'legal', 'medical', 'general', 'creative']
 const TOOL_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}(\([^()\n]{1,120}\))?$/
 const PERMISSION_MODES: { value: NonNullable<ClaudeWorkerSettings['permission_mode']>; label: string }[] = [
@@ -50,6 +50,41 @@ export function WorkerPage() {
         description="Hands medium and hard coding or agentic prompts to the signed-in Claude Code CLI on this host, which works with its own tools and returns the result"
       />
       <div className="grid gap-3 xl:grid-cols-2">
+        <Panel title="Claude access" description="How the pool reaches Claude when Jev picks a Claude model" className="xl:col-span-2">
+          <ToggleRow
+            title="Claude picks run on Claude Code"
+            description={
+              <>
+                Pool picks of a Claude model go to the Claude Code CLI with that model, also when the harness sent tools. Claude Code then
+                works with its own tools on this host and answers in text{worker.enabled ? '' : ' (needs the worker enabled)'}
+              </>
+            }
+            control={
+              <Switch
+                checked={worker.pool_with_tools ?? false}
+                onCheckedChange={(v) => set({ pool_with_tools: v })}
+                aria-label="Claude picks run on Claude Code"
+              />
+            }
+          />
+          <Separator className="my-1" />
+          <ToggleRow
+            title="Anthropic direct"
+            description={
+              <>
+                Sends Claude picks to the anthropic provider instead of Claude Code. Its subscription transport is not supported yet and
+                rejects every call, so keep this off until a supported Anthropic integration is configured
+              </>
+            }
+            control={
+              <Switch
+                checked={draft.anthropic_direct ?? false}
+                onCheckedChange={(v) => editor.update((prev) => ({ ...prev, anthropic_direct: v }))}
+                aria-label="Anthropic direct"
+              />
+            }
+          />
+        </Panel>
         <Panel title="When to delegate">
           <ToggleRow
             title="Worker enabled"

@@ -78,6 +78,35 @@ test.describe('dashboard', () => {
     assertNoUnexpectedProblems(problems)
   })
 
+  test('a failed call opens its error details in a modal', async ({ page }, info) => {
+    const problems = trackPageHealth(page)
+    // Anonymous viewers see the failure but not its message.
+    await page.goto('/dashboard#/activity')
+    await page.getByRole('combobox', { name: 'Status' }).click()
+    await page.getByRole('option', { name: 'Failed' }).click()
+    await page.getByRole('button', { name: 'Show error details' }).first().click()
+    await expect(page.getByRole('dialog').getByTestId('error-detail')).toHaveText('Sign in to see the error message.')
+    await page.getByRole('dialog').getByRole('button', { name: 'Close' }).first().click()
+    await signIn(page)
+    await page.goto('/dashboard#/activity')
+    await expect(page.getByRole('heading', { name: 'Activity' })).toBeVisible()
+    await page.getByRole('combobox', { name: 'Status' }).click()
+    await page.getByRole('option', { name: 'Failed' }).click()
+    const details = page.getByRole('button', { name: 'Show error details' }).first()
+    await expect(details).toBeVisible()
+    await details.click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog.getByRole('heading', { name: 'Call failed' })).toBeVisible()
+    await expect(dialog.getByTestId('error-detail')).toContainText('E2E fixture usage limit reached')
+    await expect(dialog).toContainText('failed over to opencode-go/kimi-k3.1-pro')
+    await expect(dialog).toContainText('Claude Code (claude-code)')
+    await expect(dialog).toContainText('1,834 ms')
+    await shot(page, 'activity-error-details', info.project.name)
+    await dialog.getByRole('button', { name: 'Close' }).first().click()
+    await expect(dialog).toHaveCount(0)
+    assertNoUnexpectedProblems(problems)
+  })
+
   test('management pages ask for an account, never the proxy token', async ({ page }) => {
     await page.goto('/dashboard#/routing')
     await expect(page.getByRole('heading', { name: 'Sign in to the router' })).toBeVisible()
@@ -112,6 +141,26 @@ test.describe('dashboard', () => {
       await expect(page.locator('main h1')).toBeVisible()
       await shot(page, p, info.project.name)
     }
+    assertNoUnexpectedProblems(problems)
+  })
+
+  test('Claude access toggles save from the worker page', async ({ page }, info) => {
+    const problems = trackPageHealth(page)
+    await signIn(page)
+    await page.goto('/dashboard#/worker')
+    const names = ['Worker enabled', 'Claude picks run on Claude Code', 'Anthropic direct']
+    const before: Record<string, string | null> = {}
+    for (const name of names) before[name] = await page.getByRole('switch', { name }).getAttribute('aria-checked')
+    for (const name of names) await page.getByRole('switch', { name }).click()
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect(page.getByText('Saved. The router uses it from the next request')).toBeVisible()
+    await page.reload()
+    for (const name of names) await expect(page.getByRole('switch', { name })).not.toHaveAttribute('aria-checked', before[name] ?? '')
+    await shot(page, 'worker-claude-access', info.project.name)
+    // Restore the seed state for the next project.
+    for (const name of names) await page.getByRole('switch', { name }).click()
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toHaveCount(0)
     assertNoUnexpectedProblems(problems)
   })
 

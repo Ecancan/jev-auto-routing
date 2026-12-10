@@ -212,7 +212,10 @@ _IN_M = re.compile(r"in\s+(\d+)\s*m(?:in(?:ute)?s?)?\b", re.I)
 def backoff_from_error(exc, default=900):
     """Seconds to bench a credential after a quota error, using the provider's own reset hint
     ("Limit resets at 03:00 (in 1h 40m)") or a Retry-After header when present."""
-    response = getattr(exc, "response", None)
+    try:
+        response = getattr(exc, "response", None)
+    except KeyError:  # Python 3.9: body-less HTTPError
+        response = None
     headers = getattr(response, "headers", None) or {}
     try:
         retry_after = headers.get("retry-after") if hasattr(headers, "get") else None

@@ -124,6 +124,8 @@ def test_failures_are_classified_without_leaking_text(worker, monkeypatch, mode,
     with pytest.raises(cw.ClaudeWorkerError) as err:
         cw.complete({"messages": msgs(("user", "hi"))}, "claude-code", "s4", cfg)
     assert err.value.status_code == code and "login" not in str(err.value).lower()
+    # The operator-only detail names the cause for the dashboard's error modal.
+    assert "status %s" % code in err.value.detail and "error:" in err.value.detail
 
 
 def test_timeout_maps_to_504(worker):

@@ -54,6 +54,10 @@ export interface RecentEvent {
   client_harness?: string
   client_version?: string
   client_address?: string
+  // Failure diagnostics (inference errors only); '' / null on older rows.
+  error_class?: string
+  error_detail?: string
+  latency_ms?: number | null
 }
 
 export interface Facet {
@@ -82,6 +86,8 @@ export interface ActivityResponse {
   next_before_id: number | null
   facets: { machine: Facet[]; harness: Facet[]; provider: Facet[] }
   clients: ClientModelRow[]
+  // False for anonymous viewers: error_detail is blanked until sign-in.
+  details_visible?: boolean
 }
 
 export interface ActivityFilters {
@@ -181,6 +187,8 @@ export interface ClaudeWorkerSettings {
   timeout_seconds?: number
   workloads?: string[]
   min_difficulty?: 'simple' | 'medium' | 'hard'
+  // Claude pool picks may answer requests that carry harness tool schemas.
+  pool_with_tools?: boolean
   max_transcript_chars?: number
   max_result_chars?: number
 }
@@ -199,6 +207,8 @@ export interface RouterConfig {
   allowed_hosts?: string[]
   pool?: PoolSettings
   claude_worker?: ClaudeWorkerSettings
+  // Claude rows use the direct Anthropic transport instead of Claude Code (off by default).
+  anthropic_direct?: boolean
   matrix_refresh?: { max_age_seconds?: number }
 }
 

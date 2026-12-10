@@ -1,8 +1,9 @@
-import { useCallback, useMemo, useState } from 'react'
-import { ChevronDown, Laptop, Search, Server, X } from 'lucide-react'
+import { useCallback, useMemo, useState, type ReactNode } from 'react'
+import { ChevronDown, CircleAlert, Laptop, Search, Server, X } from 'lucide-react'
 import { api } from '@/api/client'
 import type { ActivityFilters, ActivityResponse, ClientModelRow, RecentEvent } from '@/api/types'
 import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -13,6 +14,7 @@ import { Panel } from '@/components/app/Panel'
 import { RoutePath } from '@/components/app/RoutePath'
 import { StatusDot } from '@/components/app/StatusDot'
 import { harnessLabel, machineLabel } from '@/components/app/clients'
+import { PROVIDER_LABELS } from '@/components/app/providers'
 import { formatCompact, formatNumber, formatRelative, formatTimestamp, formatUsd, plural } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { usePolling } from '@/state/usePolling'
@@ -51,7 +53,9 @@ export function ActivityPage() {
     const q = query.trim().toLowerCase()
     if (!q) return loaded
     return loaded.filter((e) =>
-      [e.model, e.reason, e.model_reason, e.route, e.workload, e.client_machine, e.client_harness].some((v) => v?.toLowerCase().includes(q)),
+      [e.provider, e.model, e.reason, e.model_reason, e.route, e.workload, e.client_machine, e.client_harness, e.error_class, e.error_detail].some((v) =>
+        v?.toLowerCase().includes(q),
+      ),
     )
   }, [loaded, query])
 
@@ -61,6 +65,7 @@ export function ActivityPage() {
     setOlder({ key, events: [...(older && older.key === key ? older.events : []), ...page.events], next: page.next_before_id })
   }
 
+  const [details, setDetails] = useState<RecentEvent | null>(null)
   const active = Boolean(filters.machine !== undefined || filters.harness !== undefined || filters.provider || filters.kind || filters.status)
 
   return (
@@ -159,7 +164,7 @@ export function ActivityPage() {
                   <TableHead>Reason</TableHead>
                   <TableHead className="w-32 text-right">Tokens in / out</TableHead>
                   <TableHead className="w-24 text-right">Cost</TableHead>
-                  <TableHead className="w-28 pr-5">Status</TableHead>
+                  <TableHead className="w-40 pr-5">Status</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -168,6 +173,7 @@ export function ActivityPage() {
                     key={event.id ?? `${event.ts}-${i}`}
                     event={event}
                     onClient={() => set({ machine: event.client_machine ?? '', harness: event.client_harness ?? '' })}
+                    onDetails={() => setDetails(event)}
                   />
                 ))}
               </TableBody>
@@ -182,7 +188,82 @@ export function ActivityPage() {
           </>
         )}
       </Panel>
+      <ErrorDetailsDialog event={details} locked={data?.details_visible === false} onClose={() => setDetails(null)} />
     </>
+  )
+}
+
+const ERROR_CLASS_HINTS: Record<string, string> = {
+  quota: 'Plan or rate limit reached; the credential is benched until its reset',
+  auth: 'Sign-in or permission problem with this provider',
+  timeout: 'The call did not finish in time',
+  connection: 'Network connection to the provider failed',
+  upstream_5xx: 'The provider answered with a server error',
+  upstream_http: 'The provider rejected the request',
+  stream_interrupted: 'The answer stream broke after it started',
+  internal: 'Routewise could not use this route (see the message)',
+}
+
+function providerName(provider: string): string {
+  const label = PROVIDER_LABELS[provider]
+  return label && label.toLowerCase() !== provider ? `${label} (${provider})` : provider
+}
+
+function ErrorDetailsDialog({ event, locked, onClose }: { event: RecentEvent | null; locked: boolean; onClose: () => void }) {
+  const rows: [string, ReactNode][] = event
+    ? [
+        ['Time', formatTimestamp(event.ts)],
+        ['Client', <ClientLabel key="c" machine={event.client_machine} harness={event.client_harness} version={event.client_version} os={event.client_os} />],
+        ['Provider', providerName(event.provider)],
+        ['Model', <span key="m" className="font-mono">{event.model}</span>],
+        ['Kind', event.kind === 'decision' ? 'Decision' : 'Inference'],
+        ['Lane', event.route || '—'],
+        ['Workload', event.workload || '—'],
+        ['Route reason', event.reason || '—'],
+        ['Model reason', event.model_reason || '—'],
+        ['Latency', event.latency_ms == null ? '—' : `${formatNumber(event.latency_ms)} ms`],
+        ['Session', <span key="s" className="font-mono">{event.session}</span>],
+      ]
+    : []
+  const cls = event?.error_class || ''
+  return (
+    <Dialog open={event !== null} onOpenChange={(open) => (open ? undefined : onClose())}>
+      <DialogContent className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <CircleAlert className="size-4 text-warn" strokeWidth={1.75} aria-hidden="true" /> Call failed
+          </DialogTitle>
+          <DialogDescription>
+            {event ? <RoutePath provider={event.provider} model={event.model} /> : null}
+          </DialogDescription>
+        </DialogHeader>
+        {event ? (
+          <div className="grid gap-4">
+            <div className="rounded-md border bg-muted/30 p-3">
+              <p className="text-[12px] font-medium tracking-wide text-muted-foreground uppercase">
+                Error{cls ? ` · ${cls}` : ''}
+              </p>
+              {cls && ERROR_CLASS_HINTS[cls] ? <p className="mt-1 text-[13px] text-subtle">{ERROR_CLASS_HINTS[cls]}</p> : null}
+              <pre className="mt-2 max-h-64 overflow-auto font-mono text-[12px] leading-relaxed break-words whitespace-pre-wrap" data-testid="error-detail">
+                {event.error_detail ||
+                  (locked
+                    ? 'Sign in to see the error message.'
+                    : 'No error message was recorded for this event (it predates error details, or the failure carried no message).')}
+              </pre>
+            </div>
+            <dl className="grid grid-cols-[120px_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[13px]">
+              {rows.map(([label, value]) => (
+                <div key={label} className="contents">
+                  <dt className="text-muted-foreground">{label}</dt>
+                  <dd className="min-w-0 truncate">{value}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        ) : null}
+        <DialogFooter showCloseButton />
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -352,7 +433,7 @@ function ClientsPanel({
   )
 }
 
-function EventRow({ event, onClient }: { event: RecentEvent; onClient: () => void }) {
+function EventRow({ event, onClient, onDetails }: { event: RecentEvent; onClient: () => void; onDetails: () => void }) {
   const reason = event.reason || event.model_reason || ''
   return (
     <TableRow>
@@ -394,7 +475,23 @@ function EventRow({ event, onClient }: { event: RecentEvent; onClient: () => voi
         {event.cost_usd === null ? <span className="text-muted-foreground">{event.cost_basis === 'subscription' ? 'plan' : '—'}</span> : formatUsd(event.cost_usd)}
       </TableCell>
       <TableCell className="pr-5">
-        <StatusDot tone={event.status === 'complete' ? 'live' : 'warn'} label={event.status === 'complete' ? 'Complete' : event.status} />
+        {event.status === 'complete' ? (
+          <StatusDot tone="live" label="Complete" />
+        ) : (
+          <span className="inline-flex items-center gap-2">
+            <StatusDot tone="warn" label={event.status} />
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-6 px-1.5 text-[12px] text-subtle"
+              onClick={onDetails}
+              aria-label="Show error details"
+              title={event.error_detail || event.error_class || 'Show error details'}
+            >
+              Details
+            </Button>
+          </span>
+        )}
       </TableCell>
     </TableRow>
   )

@@ -260,3 +260,66 @@ def test_fails_without_user_message():
     with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('routewise.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
         with pytest.raises(ValueError, match='No user message'):
             codex.complete({'messages': []}, 'gpt-5.4-mini')
+
+
+def _bare_server(codex):
+    srv = codex._Server.__new__(codex._Server)
+    srv._event_queue = codex.queue.Queue()
+    srv.usage = {}
+    return srv
+
+
+def test_wait_turn_idle_timeout_is_reset_by_each_event():
+    """A long turn that keeps streaming events must not time out, and the
+    idle timeout error must say what was seen and whether codex is alive."""
+    import threading, time
+    import routewise.codex_subscription as codex
+
+    srv = _bare_server(codex)
+    srv._stderr_tail = codex.deque(['boom: upstream stalled'], maxlen=20)
+    proc = Mock(); proc.poll.return_value = None
+    srv._proc = proc
+
+    def feed():
+        for _ in range(4):
+            time.sleep(0.1)
+            srv._event_queue.put({'method': 'item/agentMessage/delta', 'params': {}})
+    t = threading.Thread(target=feed); t.start()
+    with pytest.raises(TimeoutError) as exc:
+        srv.wait_turn(timeout=0.3, deadline=5)
+    t.join()
+    msg = str(exc.value)
+    assert 'no event for' in msg
+    assert '4 events' in msg and 'last=item/agentMessage/delta' in msg
+    assert 'codex alive' in msg and 'boom: upstream stalled' in msg
+
+
+def test_wait_turn_deadline_caps_a_never_ending_turn():
+    import threading, time
+    import routewise.codex_subscription as codex
+
+    srv = _bare_server(codex)
+    stop = threading.Event()
+
+    def feed():
+        while not stop.is_set():
+            srv._event_queue.put({'method': 'item/agentMessage/delta', 'params': {}})
+            time.sleep(0.05)
+    t = threading.Thread(target=feed); t.start()
+    try:
+        start = time.monotonic()
+        with pytest.raises(TimeoutError, match='turn deadline'):
+            srv.wait_turn(timeout=1, deadline=0.4)
+        assert time.monotonic() - start < 1.0
+    finally:
+        stop.set(); t.join()
+
+
+def test_wait_turn_reports_exited_codex_process():
+    import routewise.codex_subscription as codex
+
+    srv = _bare_server(codex)
+    proc = Mock(); proc.poll.return_value = 1
+    srv._proc = proc
+    with pytest.raises(TimeoutError, match='exited rc=1'):
+        srv.wait_turn(timeout=0.1, deadline=5)

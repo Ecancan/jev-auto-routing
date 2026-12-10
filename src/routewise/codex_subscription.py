@@ -18,10 +18,16 @@ import threading
 import queue
 import logging
 import shutil
+import time
+from collections import deque
 from typing import Optional, Any, Dict, List, Union
 from collections.abc import Generator
 
 logger = logging.getLogger(__name__)
+
+# wait_turn: max silence between two app-server events, and max turn length.
+TURN_IDLE_TIMEOUT = 60.0
+TURN_DEADLINE = 300.0
 
 
 def _ensure_codex_available() -> None:
@@ -32,7 +38,8 @@ def _ensure_codex_available() -> None:
 
 
 class _Server:
-    __slots__ = ('_proc', '_stdin', '_receive_thread', '_event_queue', 'usage')
+    __slots__ = ('_proc', '_stdin', '_receive_thread', '_event_queue', 'usage',
+                 '_stderr_tail', '_stderr_thread')
 
     def __init__(self) -> None:
         try:
@@ -54,7 +61,25 @@ class _Server:
         self._receive_thread = threading.Thread(
             target=self._receive_loop, daemon=True)
         self._receive_thread.start()
+        # stderr must be drained: an unread pipe fills up and blocks codex.
+        self._stderr_tail = deque(maxlen=20)
+        self._stderr_thread = threading.Thread(
+            target=self._stderr_loop, daemon=True)
+        self._stderr_thread.start()
         self._send({'method': 'initialized'})
+
+    def _stderr_loop(self):
+        for line in self._proc.stderr:
+            stripped = line.rstrip()
+            if stripped:
+                self._stderr_tail.append(stripped[:300])
+
+    def _diagnostics(self) -> str:
+        proc = getattr(self, '_proc', None)
+        rc = proc.poll() if proc is not None else None
+        alive = 'alive' if proc is not None and rc is None else f'exited rc={rc}'
+        tail = list(getattr(self, '_stderr_tail', None) or [])[-5:]
+        return f"codex {alive}; stderr tail: {' | '.join(tail) or '-'}"
 
     def _receive_loop(self):
         for line in self._proc.stdout:
@@ -102,7 +127,8 @@ class _Server:
             if recv.get('method') == method:
                 return recv.get('params', {})
 
-    def wait_turn(self, timeout: float = 15.0, drain: float = 0.5) -> dict:
+    def wait_turn(self, timeout: float = TURN_IDLE_TIMEOUT, drain: float = 0.5,
+                  deadline: float = TURN_DEADLINE) -> dict:
         """Run the turn until it completes or the model calls a dynamic tool.
 
         Newer codex app-servers deliver dynamic tool calls as a server->client
@@ -111,19 +137,40 @@ class _Server:
         back to its caller as OpenAI `tool_calls`, so it stops the turn here
         (the thread is ephemeral and the process is closed afterwards).
 
+        `timeout` is the longest silence allowed between two events (it is
+        reset by every event); `deadline` caps the whole turn.
+
         Returns {'completed': params|None, 'tool_calls': [params...],
                  'agent_text': str}.
         """
         out = {'completed': None, 'tool_calls': [], 'agent_text': ''}
-        wait = timeout
+        start = time.monotonic()
+        events = 0
+        last_method = None
         while True:
+            elapsed = time.monotonic() - start
+            remaining = deadline - elapsed
+            wait = drain if out['tool_calls'] else timeout
             try:
-                recv = self._event_queue.get(timeout=wait)
+                if remaining <= 0:
+                    raise queue.Empty
+                recv = self._event_queue.get(timeout=min(wait, remaining))
             except queue.Empty:
                 if out['tool_calls']:
                     return out
-                raise TimeoutError('Expected turn/completed but nothing arrived')
+                elapsed = time.monotonic() - start
+                why = ('turn deadline %.0fs reached' % deadline
+                       if elapsed >= deadline
+                       else 'no event for %.0fs' % wait)
+                detail = ('%s after %.1fs, %d events, last=%s, agent_text=%d chars; %s'
+                          % (why, elapsed, events, last_method,
+                             len(out['agent_text']), self._diagnostics()))
+                logger.warning('codex wait_turn timeout: %s', detail)
+                raise TimeoutError(
+                    'Expected turn/completed but nothing arrived (%s)' % detail)
+            events += 1
             method = recv.get('method')
+            last_method = method or ('response' if 'id' in recv else '?')
             params = recv.get('params', {}) or {}
             if method == 'thread/tokenUsage/updated':
                 self.usage = params.get('tokenUsage', {}).get('last', {})
@@ -132,9 +179,8 @@ class _Server:
                 if item.get('type') == 'agentMessage' and item.get('text'):
                     out['agent_text'] = item['text']
             elif method == 'item/tool/call' and 'id' in recv:
-                out['tool_calls'].append(params)
                 # Parallel calls arrive back to back; collect them briefly.
-                wait = drain
+                out['tool_calls'].append(params)
             elif method == 'turn/completed':
                 out['completed'] = params
                 return out

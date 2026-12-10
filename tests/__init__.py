@@ -26,5 +26,8 @@ if not os.environ.get("ROUTEWISE_TEST_SANDBOX"):
     var = os.environ.get("ROUTEWISE_VAR_DIR")
     if not var or Path(var).resolve() == (ROOT / "var").resolve():
         os.environ["ROUTEWISE_VAR_DIR"] = str(Path(_SANDBOX) / "var")
-    for name in ("ROUTEWISE_MATRIX", "ROUTEWISE_DASHBOARD_HOST"):
+    # A service shell may export these; the account tests expect the seeded defaults.
+    for name in ("ROUTEWISE_MATRIX", "ROUTEWISE_DASHBOARD_HOST",
+                 "ROUTEWISE_DASHBOARD_EMAIL", "ROUTEWISE_DASHBOARD_PASSWORD"):
         os.environ.pop(name, None)
+        os.environ.pop(name.replace("ROUTEWISE_", "JEV_ROUTER_"), None)

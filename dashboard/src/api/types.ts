@@ -187,6 +187,8 @@ export interface ClaudeWorkerSettings {
   timeout_seconds?: number
   workloads?: string[]
   min_difficulty?: 'simple' | 'medium' | 'hard'
+  // Claude pool picks may answer requests that carry harness tool schemas.
+  pool_with_tools?: boolean
   max_transcript_chars?: number
   max_result_chars?: number
 }
@@ -205,6 +207,8 @@ export interface RouterConfig {
   allowed_hosts?: string[]
   pool?: PoolSettings
   claude_worker?: ClaudeWorkerSettings
+  // Claude rows use the direct Anthropic transport instead of Claude Code (off by default).
+  anthropic_direct?: boolean
   matrix_refresh?: { max_age_seconds?: number }
 }
 

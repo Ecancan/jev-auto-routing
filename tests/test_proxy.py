@@ -267,6 +267,31 @@ class PoolProxyTests(unittest.TestCase):
         self.assertTrue(proxy.claude_pool_ok(self._worker_cfg(pool_with_tools=True),
                                              {**light, "workload": "general"}, tools_required=True))
 
+    def test_anthropic_direct_keeps_claude_rows_on_the_anthropic_transport(self):
+        cfg = {**self.cfg, "anthropic_direct": True}  # worker off: no worker-policy delegation on top
+        body = {"messages": [{"role": "user", "content": "write a poem"}], "tools": [{"type": "function"}]}
+        with self._patches([], picked="anthropic::claude-a"):
+            decision = proxy.choose_route(body, {}, {}, cfg, "key", sid="s8")
+        self.assertEqual((decision["provider"], decision["model"]), ("anthropic", "claude-a"))
+
+    def test_anthropic_rows_fail_over_without_calling_the_stub_when_direct_is_off(self):
+        handler = proxy.Handler.__new__(proxy.Handler)
+        handler.cfg = self.cfg  # worker disabled, anthropic_direct absent
+        decision = {"route": "subscription", "provider": "anthropic", "model": "claude-a", "reason": "jev",
+                    "workload": "general", "alternatives": [
+                        {"provider": "anthropic", "model": "claude-a"},
+                        {"provider": "opencode-console", "model": "opencode-go/oc-a"}]}
+        from types import SimpleNamespace as N
+        ok = N(choices=[N(message=N(content="done", tool_calls=None), finish_reason="stop")],
+               usage=N(prompt_tokens=1, completion_tokens=1, total_tokens=2))
+        calls = []
+        with patch.object(proxy, "subscription_completion", side_effect=lambda p, m, b: calls.append(p) or ok), \
+             patch.object(proxy, "record_event") as record:
+            payload = handler.run_subscription({"messages": [{"role": "user", "content": "hi"}]}, decision, "sid")
+        self.assertEqual(payload["choices"][0]["message"]["content"], "done")
+        self.assertEqual(calls, ["opencode-console"])
+        self.assertIn("Anthropic direct is off", record.call_args_list[0].kwargs["error_detail"])
+
     def test_claude_code_usage_counts_toward_the_claude_share(self):
         import time as _t
         now = _t.time()

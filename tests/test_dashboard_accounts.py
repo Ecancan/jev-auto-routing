@@ -126,13 +126,16 @@ class AccountHTTPTests(unittest.TestCase):
                 'cost_weight': {'simple': 0.4}}
         worker = {'enabled': True, 'workdir': '/home/hermes/claude-workspace', 'workloads': ['coding'],
                   'min_difficulty': 'hard', 'permission_mode': 'acceptEdits', 'allowed_tools': ['Read', 'Bash(git:*)'],
-                  'disallowed_tools': [], 'max_turns': 30, 'timeout_seconds': 1800, 'model': ''}
-        body = {'pool': pool, 'claude_worker': worker, 'matrix_refresh': {'max_age_seconds': 43200}}
+                  'disallowed_tools': [], 'max_turns': 30, 'timeout_seconds': 1800, 'model': '', 'pool_with_tools': True}
+        body = {'pool': pool, 'claude_worker': worker, 'anthropic_direct': False,
+                'matrix_refresh': {'max_age_seconds': 43200}}
         code, data, _ = self.request('/api/config', body, auth=False, headers=cookie)
         self.assertEqual(code, 200, data)
         saved = json.loads(self.handler.config_path.read_text())
         self.assertEqual(saved['pool']['shortlist_size'], 4)
         self.assertEqual(saved['claude_worker']['min_difficulty'], 'hard')
+        self.assertIs(saved['claude_worker']['pool_with_tools'], True)
+        self.assertIs(saved['anthropic_direct'], False)
         self.assertEqual(self.handler.cfg['matrix_refresh']['max_age_seconds'], 43200)
         bad = [
             {'pool': {**pool, 'target_share': {'openai-codex': 0.9}}},
@@ -142,6 +145,8 @@ class AccountHTTPTests(unittest.TestCase):
             {'claude_worker': {**worker, 'workloads': ['nope']}},
             {'claude_worker': {**worker, 'allowed_tools': ['rm -rf /']}},
             {'claude_worker': {**worker, 'model': 'gpt-6'}},
+            {'claude_worker': {**worker, 'pool_with_tools': 'yes'}},
+            {'anthropic_direct': 1},
             {'matrix_refresh': {'max_age_seconds': -1}},
         ]
         for patch_body in bad:

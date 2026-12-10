@@ -334,15 +334,28 @@ def claude_worker_ready(cfg):
     return bool(wcfg.get("enabled")) and claude_worker.binary_path(wcfg) is not None
 
 
+def anthropic_direct(cfg):
+    """Opt-in: send Claude rows to the direct `anthropic` transport instead of
+    the Claude Code worker. Off by default; the dashboard toggles it."""
+    return (cfg or {}).get("anthropic_direct") is True
+
+
+class ClaudeRouteDisabled(RuntimeError):
+    """No Claude transport is switched on for this request."""
+
+
 def claude_pool_ok(cfg, decision, tools_required):
     """May an `anthropic` pool row be chosen for this prompt?
 
+    With `anthropic_direct` on, Claude rows use the direct transport. Otherwise
     Routewise never relays Claude subscription credentials (claude_subscription
     fails closed), so a Claude row is only usable through the Claude Code
     worker. The worker answers with text and runs its own tools on this host,
     so a harness request that carries tool schemas only goes to Claude when
     the worker policy (workloads / min_difficulty) would delegate it anyway, or
     when `claude_worker.pool_with_tools` is set."""
+    if anthropic_direct(cfg):
+        return True
     if not claude_worker_ready(cfg):
         return False
     if not tools_required or claude_worker.config(cfg).get("pool_with_tools"):
@@ -350,8 +363,11 @@ def claude_pool_ok(cfg, decision, tools_required):
     return claude_worker.wants(cfg, {**decision, "route": "subscription", "provider": CLAUDE_POOL_PROVIDER})
 
 
-def via_worker(entry):
-    """Map an `anthropic` candidate onto the Claude Code worker transport."""
+def via_worker(entry, cfg=None):
+    """Map an `anthropic` candidate onto the Claude Code worker transport
+    (left as is when `anthropic_direct` is switched on)."""
+    if anthropic_direct(cfg):
+        return entry
     if isinstance(entry, dict) and entry.get("provider") == CLAUDE_POOL_PROVIDER:
         return {**entry, "provider": claude_worker.PROVIDER}
     return entry
@@ -463,6 +479,8 @@ def pool_select(prompt, decision, cfg, key, usage_sink=None, tools_required=Fals
     claude_ok = claude_pool_ok(cfg, decision, tools_required)
 
     def available(p):
+        if p == CLAUDE_POOL_PROVIDER and anthropic_direct(cfg):
+            return auth_health.is_available(pool_credential(cfg, p), health)
         if p == CLAUDE_POOL_PROVIDER:
             # Served by the Claude Code worker: its own failures bench the Claude plan.
             return claude_ok and auth_health.is_available(pool_credential(cfg, claude_worker.PROVIDER), health) \
@@ -485,7 +503,7 @@ def pool_select(prompt, decision, cfg, key, usage_sink=None, tools_required=Fals
             instructions=POOL_INSTRUCTIONS)
     chosen = next((c for c in short if ident(c) == picked), short[0])
     pool.remember(chosen.provider, chosen.model)
-    failover = [via_worker(chosen.as_dict())] + [via_worker(c.as_dict()) for c in ranked if c is not chosen][:15]
+    failover = [via_worker(chosen.as_dict(), cfg)] + [via_worker(c.as_dict(), cfg) for c in ranked if c is not chosen][:15]
     day = shares.get(86400, {})
     summary = " ".join(f"{p.split('-')[0]}={day.get(p, 0):.0%}" for p in s["target_share"])
     return chosen, reason, failover, summary
@@ -543,7 +561,7 @@ def choose_route(body, headers, states, cfg, key, sid=None, usage_sink=None, tur
             LOG.warning("pool selection failed (%s); using legacy routing", type(exc).__name__)
         if selected is not None:
             chosen, model_reason, failover, summary = selected
-            decision.update(route="subscription", provider=via_worker({"provider": chosen.provider})["provider"],
+            decision.update(route="subscription", provider=via_worker({"provider": chosen.provider}, cfg)["provider"],
                             model=chosen.model,
                             model_reason=model_reason, alternatives=failover, pool_shares=summary,
                             pool_score=round(chosen.score, 3))
@@ -927,12 +945,16 @@ class Handler(BaseHTTPRequestHandler):
         candidates = candidates if isinstance(candidates, list) else [candidates]
         tried = set()
         while True:
-            if decision["provider"] == CLAUDE_POOL_PROVIDER and claude_worker_ready(self.cfg):
+            if decision["provider"] == CLAUDE_POOL_PROVIDER and not anthropic_direct(self.cfg) \
+                    and claude_worker_ready(self.cfg):
                 # Claude is only reachable through the Claude Code binary (see claude_subscription).
                 decision = {**decision, "provider": claude_worker.PROVIDER}
             provider, model = decision["provider"], decision["model"]
             started = time.monotonic()
             try:
+                if provider == CLAUDE_POOL_PROVIDER and not anthropic_direct(self.cfg):
+                    raise ClaudeRouteDisabled("Anthropic direct is off and the Claude Code worker is unavailable; "
+                                              "enable one of them on the dashboard Claude Code page")
                 if provider == claude_worker.PROVIDER:
                     with self.heartbeat(body):
                         completion = claude_worker.complete(body, model, sid, self.cfg)

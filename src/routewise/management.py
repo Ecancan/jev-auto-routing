@@ -154,6 +154,8 @@ def validate(cfg):
         validate_pool(cfg['pool'], routed_providers)
     if 'claude_worker' in cfg:
         validate_claude_worker(cfg['claude_worker'])
+    if 'anthropic_direct' in cfg and type(cfg['anthropic_direct']) is not bool:
+        raise ValueError('anthropic_direct must be true or false')
     if 'matrix_refresh' in cfg:
         refresh = cfg['matrix_refresh']
         if not isinstance(refresh, dict) or set(refresh) - {'max_age_seconds'}:
@@ -244,11 +246,13 @@ def validate_claude_worker(worker):
     if not isinstance(worker, dict):
         raise ValueError('claude_worker must be an object')
     known = {'enabled', 'binary', 'workdir', 'model', 'permission_mode', 'allowed_tools', 'disallowed_tools',
-             'max_turns', 'timeout_seconds', 'workloads', 'min_difficulty', 'max_transcript_chars', 'max_result_chars'}
+             'max_turns', 'timeout_seconds', 'workloads', 'min_difficulty', 'max_transcript_chars', 'max_result_chars',
+             'pool_with_tools'}
     if set(worker) - known:
         raise ValueError('unknown claude_worker field: ' + ', '.join(sorted(set(worker) - known)))
-    if 'enabled' in worker and type(worker['enabled']) is not bool:
-        raise ValueError('claude_worker.enabled must be boolean')
+    for flag in ('enabled', 'pool_with_tools'):
+        if flag in worker and type(worker[flag]) is not bool:
+            raise ValueError('claude_worker.%s must be boolean' % flag)
     for field in ('binary', 'workdir'):
         value = worker.get(field, '')
         if not isinstance(value, str) or (value and not re.fullmatch(r'[~/][A-Za-z0-9._/ -]{0,255}', value)):
@@ -601,7 +605,7 @@ def post(h, body):
             h.send_json(200, device_login.cancel(provider)); return True
         h.send_json(200, device_login.start(provider)); return True
     if h.path == '/api/config':
-        allowed = {'routes','model_selection','decision_model','premium_enabled','minimum_openrouter_balance_usd','min_confidence','allow_delegation','decision_backends','allowed_hosts','fallback_free_only','routing_mode','pool','claude_worker','matrix_refresh','evolution'}
+        allowed = {'routes','model_selection','decision_model','premium_enabled','minimum_openrouter_balance_usd','min_confidence','allow_delegation','decision_backends','allowed_hosts','fallback_free_only','routing_mode','pool','claude_worker','anthropic_direct','matrix_refresh','evolution'}
         if set(body) - allowed:
             raise ValueError('unknown editable field')
         if 'allowed_hosts' in body and not strict_loopback(h):

@@ -144,6 +144,26 @@ test.describe('dashboard', () => {
     assertNoUnexpectedProblems(problems)
   })
 
+  test('Claude access toggles save from the worker page', async ({ page }, info) => {
+    const problems = trackPageHealth(page)
+    await signIn(page)
+    await page.goto('/dashboard#/worker')
+    const names = ['Worker enabled', 'Claude picks run on Claude Code', 'Anthropic direct']
+    const before: Record<string, string | null> = {}
+    for (const name of names) before[name] = await page.getByRole('switch', { name }).getAttribute('aria-checked')
+    for (const name of names) await page.getByRole('switch', { name }).click()
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect(page.getByText('Saved. The router uses it from the next request')).toBeVisible()
+    await page.reload()
+    for (const name of names) await expect(page.getByRole('switch', { name })).not.toHaveAttribute('aria-checked', before[name] ?? '')
+    await shot(page, 'worker-claude-access', info.project.name)
+    // Restore the seed state for the next project.
+    for (const name of names) await page.getByRole('switch', { name }).click()
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toHaveCount(0)
+    assertNoUnexpectedProblems(problems)
+  })
+
   test('password change works, then is reverted', async ({ page }) => {
     await signIn(page)
     const change = async (from: string, to: string) => {

@@ -53,7 +53,7 @@ def connect():
                     raise
     # Live evaluation: why a call failed (quota/timeout/connection/...) and how long it took.
     # Reliability signals, kept apart from answer quality. Old rows read as ''/NULL.
-    for name, decl in (('error_class', "TEXT DEFAULT ''"), ('latency_ms', 'INTEGER')):
+    for name, decl in (('error_class', "TEXT DEFAULT ''"), ('latency_ms', 'INTEGER'), ('error_detail', "TEXT DEFAULT ''")):
         if name not in columns:
             try:
                 db.execute('ALTER TABLE events ADD COLUMN ' + name + ' ' + decl)
@@ -65,7 +65,7 @@ def connect():
 
 
 def record(session, kind, provider, model, workload, status, reason='', model_reason='', route='', usage=None, cost_basis="unreported", turn_id='', *, client=None,
-           error_class='', latency_ms=None):
+           error_class='', latency_ms=None, error_detail=''):
     # Preserve original positional (..., status, usage, cost_basis) API.
     if isinstance(reason, dict) or reason is None:
         usage, cost_basis = reason, model_reason or cost_basis
@@ -85,25 +85,26 @@ def record(session, kind, provider, model, workload, status, reason='', model_re
         db.execute("""INSERT INTO events (ts, session, kind, provider, model, workload, status, reason, model_reason, route,
                        input_tokens, output_tokens, cost_usd, cost_basis, turn_id,
                        client_machine, client_os, client_harness, client_version, client_address,
-                       error_class, latency_ms)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       error_class, latency_ms, error_detail)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                    (int(time.time()), session[:200], kind, provider, model, workload, status, reason[:200], model_reason[:200], route[:200],
                     input_tokens, output_tokens, cost, cost_basis, turn_id[:200]) + client_values
-                   + (str(error_class or '')[:40], None if latency_ms is None else max(0, int(latency_ms))))
+                   + (str(error_class or '')[:40], None if latency_ms is None else max(0, int(latency_ms)),
+                      str(error_detail or '')[:2000]))
 
 
 SUBSCRIPTION_PROVIDERS = ('openai-codex', 'anthropic', 'opencode-console', 'opencode-go', 'claude-code')
 EVENT_FIELDS = """id, ts, session, kind, provider, model, workload, status, reason, model_reason, route,
                   input_tokens, output_tokens, cost_usd, cost_basis,
                   client_machine, client_os, client_harness, client_version, client_address,
-                  error_class, latency_ms"""
+                  error_class, latency_ms, error_detail"""
 
 
 def _event(row):
     out = dict(row)
     out['access_mode'] = ('subscription' if out['provider'] in SUBSCRIPTION_PROVIDERS
                           else 'api' if out['provider'] == 'openrouter' else 'unknown')
-    for name in CLIENT_COLUMNS + ('error_class',):
+    for name in CLIENT_COLUMNS + ('error_class', 'error_detail'):
         out[name] = out.get(name) or ''
     return out
 

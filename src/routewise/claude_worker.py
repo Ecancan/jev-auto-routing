@@ -11,6 +11,8 @@ hand it to another model/provider or resume the same Claude Code session.
 Design rules
 * No OAuth token is read, copied or forwarded; only the binary is executed.
 * The harness's tool schemas are ignored: Claude never returns ``tool_calls``.
+  The one exception is made by Routewise itself, which may ask the harness for
+  a skill this host lacks before running Claude (see ``skill_bridge``).
 * Session continuity: the router session id maps to a Claude Code session id
   (``--resume``); only messages added since the last Claude turn are sent. If
   the earlier history no longer matches (the harness compacted or replaced it),
@@ -31,7 +33,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import paths
+from . import paths, skill_bridge
 
 PROVIDER = "claude-code"
 DEFAULTS = {
@@ -40,7 +42,9 @@ DEFAULTS = {
     "workdir": "",                   # empty = ~/claude-workspace
     "model": "",                     # empty = Claude Code default for the account
     "permission_mode": "acceptEdits",
-    "allowed_tools": ["Read", "Glob", "Grep", "Edit", "Write", "WebFetch", "WebSearch",
+    "install_skills": True,          # fetch skills this host lacks from the harness
+    "skills_dir": "",                # empty = ~/.claude/skills
+    "allowed_tools": ["Skill", "Read", "Glob", "Grep", "Edit", "Write", "WebFetch", "WebSearch",
                       "Bash(git:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(python3:*)"],
     "disallowed_tools": ["Bash(sudo:*)", "Bash(ssh:*)", "Bash(rm -rf:*)"],
     "max_turns": 25,
@@ -251,6 +255,10 @@ def complete(body, model, sid, cfg):
     disconnects; an identical retry (same session + same messages) attaches to
     the running job or receives the finished result instead of re-running
     Claude. Failures are not cached, so a retry after an error runs again."""
+    if config(cfg)["enabled"]:
+        reply, body = skill_bridge.prepare(body, config(cfg))
+        if reply:
+            return reply
     key = _job_key(body, sid)
     now = time.time()
     with _JOBS_LOCK:

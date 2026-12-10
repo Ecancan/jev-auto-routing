@@ -90,3 +90,11 @@ def test_free_failure_tries_another_free_model_only():
     assert [r['model'] for r in outbound] == ['free-a', 'free-b']
     assert all(r['provider']['max_price']['prompt'] == 0 for r in outbound)
     assert send.call_args.args[0] == 200
+
+
+def test_error_helpers_accept_bodyless_http_error():
+    import urllib.error
+    exc = urllib.error.HTTPError('https://test', 429, 'limited', {}, None)
+    assert proxy.error_class(exc) == 'quota'
+    assert 'HTTP 429' in proxy.error_detail(exc)
+    assert pool.backoff_from_error(exc) == 900

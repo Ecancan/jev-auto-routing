@@ -69,12 +69,21 @@ REACT_DASHBOARD_CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 
                        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 
+def _exc_attr(exc, name):
+    """getattr(exc, name, None) that also survives Python 3.9, where a missing
+    attribute on a body-less HTTPError raises KeyError, not AttributeError."""
+    try:
+        return getattr(exc, name, None)
+    except KeyError:
+        return None
+
+
 def _status_code(exc):
     for attr in ("status_code", "code"):
-        value = getattr(exc, attr, None)
+        value = _exc_attr(exc, attr)
         if isinstance(value, int):
             return value
-    response = getattr(exc, "response", None)
+    response = _exc_attr(exc, "response")
     value = getattr(response, "status_code", None) if response is not None else None
     return value if isinstance(value, int) else None
 
@@ -114,7 +123,7 @@ def error_detail(exc, failover_to=None):
     anything token-shaped. Prompt/completion text is never part of it."""
     code = _status_code(exc)
     text = type(exc).__name__ + (" (HTTP %s)" % code if code else "")
-    message = getattr(exc, "detail", None) or str(exc)
+    message = _exc_attr(exc, "detail") or str(exc)
     if isinstance(exc, urllib.error.HTTPError):
         try:
             raw = exc.read(2000).decode("utf-8", "replace")

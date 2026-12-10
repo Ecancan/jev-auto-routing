@@ -19,6 +19,7 @@ import urllib.request
 from . import dashboard_users, device_login, paths
 from .evolution import metrics as evolution_metrics_mod
 from .evolution import store as evolution_store
+from .evolution import live as evolution_live
 
 LOCK = threading.RLock()
 SESSIONS = {}  # cookie value -> {"email": str, "exp": float}
@@ -129,6 +130,8 @@ def validate(cfg):
     for field in ('premium_enabled', 'allow_delegation', 'fallback_free_only'):
         if field in cfg and type(cfg[field]) is not bool:
             raise ValueError(field + ' must be boolean')
+    if 'evolution' in cfg:
+        validate_evolution(cfg['evolution'])
     if 'routing_mode' in cfg and cfg['routing_mode'] not in ('subscription_pool', 'legacy'):
         raise ValueError('routing_mode must be subscription_pool or legacy')
     for field in ('min_confidence', 'minimum_openrouter_balance_usd'):
@@ -218,6 +221,23 @@ WORKER_PERMISSION_MODES = ('default', 'acceptEdits', 'plan', 'bypassPermissions'
 WORKER_DIFFICULTIES = ('simple', 'medium', 'hard')
 WORKLOADS = ('coding', 'agentic', 'science', 'engineering', 'multilingual', 'finance', 'legal', 'medical', 'general', 'creative')
 TOOL_RE = r'[A-Za-z][A-Za-z0-9_]{0,63}(\([^()\n]{1,120}\))?'
+
+
+EVOLUTION_ROUTING_MODES = ('off', 'shadow', 'on')
+
+
+def validate_evolution(evo):
+    """``evolution``: live_labeling (bool, default true) and routing_mode
+    (off/shadow/on, default shadow -- outcome-aware routing is measured, not applied)."""
+    if not isinstance(evo, dict):
+        raise ValueError('evolution must be an object')
+    known = {'live_labeling', 'routing_mode'}
+    if set(evo) - known:
+        raise ValueError('unknown evolution field: ' + ', '.join(sorted(set(evo) - known)))
+    if 'live_labeling' in evo and not isinstance(evo['live_labeling'], bool):
+        raise ValueError('evolution.live_labeling must be true or false')
+    if 'routing_mode' in evo and evo['routing_mode'] not in EVOLUTION_ROUTING_MODES:
+        raise ValueError('evolution.routing_mode must be off, shadow or on')
 
 
 def validate_claude_worker(worker):
@@ -485,6 +505,13 @@ def get(h):
         h.send_json(200, status(h)); return True
     if path == '/api/evolution':
         h.send_json(200, evolution_report(urllib.parse.parse_qs(parsed.query))); return True
+    if path == '/api/evolution/live':
+        query = urllib.parse.parse_qs(parsed.query)
+        try:
+            hours = int((query.get('hours') or ['168'])[0])
+        except ValueError:
+            hours = 168
+        h.send_json(200, evolution_live.summary(hours)); return True
     return False
 
 
@@ -518,6 +545,17 @@ def post(h, body):
             with LOCK:
                 SESSIONS.pop(value, None)
         h.send_json(200, {'status':'signed_out'}); return True
+    if h.path == '/api/feedback':
+        # Explicit verdict on the last delivered answer (/routewise good|bad). Metadata only:
+        # verdict + optional session/turn ids; any free text in the body is ignored.
+        verdict = str(body.get('verdict') or '').strip().lower()
+        if verdict not in evolution_live.FEEDBACK_LABELS:
+            h.send_json(400, {'error': {'message': "verdict must be 'good' or 'bad'"}}); return True
+        result = evolution_live.record_feedback(verdict, session=str(body.get('session') or '')[:200],
+                                                turn_id=str(body.get('turn_id') or '')[:200])
+        if result is None:
+            h.send_json(404, {'error': {'message': 'no delivered answer to attach feedback to'}}); return True
+        h.send_json(200, {'status': 'recorded', **result}); return True
     if h.path == '/api/account/password':
         user = session_user(h)
         if not user:
@@ -563,7 +601,7 @@ def post(h, body):
             h.send_json(200, device_login.cancel(provider)); return True
         h.send_json(200, device_login.start(provider)); return True
     if h.path == '/api/config':
-        allowed = {'routes','model_selection','decision_model','premium_enabled','minimum_openrouter_balance_usd','min_confidence','allow_delegation','decision_backends','allowed_hosts','fallback_free_only','routing_mode','pool','claude_worker','matrix_refresh'}
+        allowed = {'routes','model_selection','decision_model','premium_enabled','minimum_openrouter_balance_usd','min_confidence','allow_delegation','decision_backends','allowed_hosts','fallback_free_only','routing_mode','pool','claude_worker','matrix_refresh','evolution'}
         if set(body) - allowed:
             raise ValueError('unknown editable field')
         if 'allowed_hosts' in body and not strict_loopback(h):

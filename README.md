@@ -1,105 +1,432 @@
-# Routewise — Self-Hosted OpenAI-Compatible LLM Router for Codex, Claude Code and OpenCode Go
+# Routewise — Self-Hosted OpenAI-Compatible LLM Router for Codex, Claude Code, OpenCode Go and OpenRouter
 
-**Routewise** routes every prompt from your AI coding agents to the best subscription you already pay
-for — **ChatGPT Codex**, **Claude Code** or **OpenCode Go** — and falls back to **OpenRouter** when a plan
-hits its limit. Clients such as **Hermes Agent** and **OpenCode** see one OpenAI-compatible model, `auto`;
-Routewise decides where each turn runs.
+> Route every prompt from your AI coding agents to the subscription you already pay for — **ChatGPT Codex**, **Claude Code** or **OpenCode Go** — behind one OpenAI-compatible model called `auto`, with automatic failover to **OpenRouter** when a plan hits its limit. Hermes Agent and OpenCode see a single endpoint; Routewise decides where each turn runs.
 
-- **One endpoint for every agent:** `/v1/chat/completions` with streaming and tool calls, model `auto`.
-- **Subscription-first routing:** prompts are classified (workload, difficulty) and sent to a subscription
-  with remaining quota; limits and auth errors fail over automatically.
-- **Claude Code worker:** hard coding/agentic tasks run in the official `claude` CLI with its own tools; the
-  report returns to your agent, and the next prompt is routed again.
-- **Cost guard:** optional free-only fallback uses OpenRouter models with a verified zero price, never a
-  paid model by surprise.
-- **Private by design:** listens on loopback; publish it to your machines with Tailscale, bearer token
-  required. Vendor logins stay on the server.
-- **Usage dashboard:** routing decisions, reasons, tokens and reported spend per provider.
+[![GitHub](https://img.shields.io/badge/GitHub-Ecancan/routewise-black?logo=github)](https://github.com/Ecancan/routewise)
+[![PyPI](https://img.shields.io/badge/PyPI-routewise-blue?logo=pypi)](https://pypi.org/project/routewise/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9+-yellow.svg)](https://www.python.org/)
+[![Tailscale](https://img.shields.io/badge/Private%20access-Tailscale-blue?logo=tailscale)](https://tailscale.com/)
 
-## Get started
+---
 
-- **Server setup (recommended):** [Self-hosted subscription router setup guide](docs/guides/self-hosted-subscription-router-setup.md)
-  — install on a Linux server, connect Codex, Claude Code, OpenCode Go and OpenRouter, publish with
-  Tailscale and connect Hermes Agent or OpenCode.
-- **Architecture:** [docs/architecture.md](docs/architecture.md) · **Claude Code worker:** [docs/claude-worker.md](docs/claude-worker.md)
-  · **OpenCode Go credentials:** [docs/opencode-go-console.md](docs/opencode-go-console.md)
-- **AI agents installing Routewise:** follow [AGENTS.md](AGENTS.md).
+## What Routewise does
 
-Quick local run (loopback only):
+Routewise is a **self-hosted, OpenAI-compatible LLM router** that puts your existing AI subscriptions behind a single endpoint. Instead of giving every agent its own API keys and model list, your clients (Hermes Agent, OpenCode, or any OpenAI-compatible client) talk to Routewise on model `auto`, and Routewise:
+
+- **Routes subscription-first:** classifies each prompt (workload, difficulty) and sends it to a subscription with remaining quota — ChatGPT **Codex**, **Claude Code** or **OpenCode Go**.
+- **Fails over automatically:** when a subscription is rate-limited or returns an auth error, the next candidate is tried, then OpenRouter.
+- **Guards your budget:** optional `fallback_free_only` uses only verified zero-price OpenRouter models — never a paid model by surprise.
+- **Runs Claude Code as a worker:** hard coding and agentic tasks run in the official `claude` CLI with its own tools; the report comes back to your agent and the next prompt is routed again.
+- **Stays private:** listens on loopback (`127.0.0.1`); you publish it to your machines over **Tailscale** with a required bearer token. Vendor logins never leave the server.
+- **Reports usage:** routing decisions, reasons, tokens and reported spend per provider through an authenticated dashboard and `/api/usage`, `/api/limits` endpoints.
+
+```
+Hermes / OpenCode / any OpenAI client
+        │  model: auto  (HTTPS, tailnet only, bearer token)
+        ▼
+tailscale serve :443  ──►  Routewise 127.0.0.1:8766
+                              │ 1. classify the prompt (workload, difficulty)
+                              │ 2. pick a subscription that still has quota
+                              ▼
+   ┌──────────────┬────────────────┬──────────────────┬──────────────────────────┐
+   │ Codex        │ OpenCode Go    │ Claude Code      │ OpenRouter               │
+   │ (CLI app-    │ (API key or    │ (worker: runs    │ (budget / verified-free  │
+   │  server)     │ Console login) │ its own tools)   │ fallback)                │
+   └──────────────┴────────────────┴──────────────────┴──────────────────────────┘
+```
+
+---
+
+## Requirements
+
+### Server
+
+| Requirement | Minimum | Notes |
+|---|---|---|
+| OS | Debian 12/13 or Ubuntu 22.04+ | Any systemd Linux works; a small VM or LXC is enough |
+| CPU / RAM / disk | 2 vCPU, 2 GiB RAM, 20 GiB | Claude Code worker tasks need the RAM |
+| Python | 3.9+ | Standard library only at runtime |
+| Node.js | 22+ | For the vendor CLIs (Codex, Claude Code, OpenCode Console) |
+| Network | Outbound HTTPS | No inbound ports are opened |
+| Tailscale | Installed and logged in | Used for private HTTPS access over your tailnet |
+
+### Subscriptions and keys
+
+| Provider | What you need | How it is used | Required? |
+|---|---|---|---|
+| OpenRouter | API key (`sk-or-…`) with a small credit balance | Routing decisions, budget fallback, free-model fallback | **Yes** |
+| ChatGPT Codex | ChatGPT plan with Codex access | `codex` CLI device login on the server | Optional |
+| OpenCode Go | OpenCode Go plan | Go API key **with model access**, or OpenCode Console sign-in | Optional |
+| Claude Code | Claude Pro/Max plan | Official `claude` CLI signed in on the server, used as a worker | Optional |
+
+At least one subscription is recommended; without any, Routewise still works on OpenRouter alone.
+
+---
+
+## Quick start (loopback only)
 
 ```bash
 git clone https://github.com/Ecancan/routewise.git && cd routewise
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 mkdir -p var && cp src/routewise/data/routes.example.json var/routes.json
 .venv/bin/python -m routewise.setup_token
-OPENROUTER_API_KEY=... scripts/serve.sh          # http://127.0.0.1:8766/health
+OPENROUTER_API_KEY=sk-or-... scripts/serve.sh   # http://127.0.0.1:8766/health
 ```
 
-> Install from Git. The unrelated `routewise` package on PyPI is not this project.
+> Install from Git. The unrelated `routewise` package on PyPI is **not** this project — do not `pip install routewise` from the index.
 
-**Privacy:** the first 4,000 characters of each new prompt are sent to the routing decision model
-(OpenRouter `typesafe/jev-1.13` by default); the full conversation goes to the provider that serves the
-turn. Don't use `auto` for confidential prompts.
+Test it:
 
-**Upgrading from "Jev Auto":** old names keep working — `JEV_ROUTER_*`/`JEV_AUTO_API_KEY` environment
-variables, `~/.config/jev-router`, `jev-auto-token`, `jev-auto-usage.sqlite3` and the `X-Jev-Session` /
-`X-Jev-Turn` headers are read when the new ones are absent.
-
-## Layout
-
-```
-src/routewise/          the package (single source of truth for behaviour)
-  paths.py               every on-disk location, in one place
-  router.py              Jev decision core (stdlib only)
-  proxy.py               loopback HTTP server, transport per route
-  pool.py                subscription-pool scoring
-  catalog.py             OpenRouter model catalog + benchmarks
-  ledger.py              SQLite usage ledger
-  auth_health.py         credential exhaustion tracking
-  management.py          authenticated dashboard API
-  install.py             provider registration
-  setup_token.py         loopback bearer token
-  cli.py                 routewise {serve,route,install}
-  data/                  tracked defaults: routes.example.json, dashboard.html (legacy fallback)
-  data/dashboard/         committed React dashboard build (index.html + hashed assets)
-dashboard/               React + TypeScript + Vite source for the dashboard (own package.json, not a runtime dependency)
-scripts/                 serve.sh, build_matrix, smoke tests
-tests/                   unit tests (python) + OpenCode plugin test (node)
-deploy/                  LaunchAgent plist template, systemd unit
-integrations/            Hermes provider plugin, OpenCode plugin
-docs/                    dashboard and operational notes
-var/                     machine state, git-ignored (created on first run)
+```bash
+TOKEN=$(cat ~/.config/routewise/routewise-token)
+curl -s http://127.0.0.1:8766/v1/chat/completions \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Say OK"}]}'
 ```
 
-`var/` holds this machine's routing policy and generated artifacts:
+---
 
-| File | Origin | Committed |
+## Full self-hosted installation (production on Linux)
+
+This guide installs Routewise on one Linux server, connects every subscription on that server, and exposes it privately over Tailscale so all your machines share one router. Time: about 45 minutes. Result: `https://<router-host>.<tailnet>.ts.net/v1` serving model `auto`, reachable only from your tailnet, protected by a bearer token.
+
+### Step 1 — Prepare the server
+
+```bash
+sudo apt update
+sudo apt install -y git python3 python3-venv curl sqlite3 ca-certificates
+sudo useradd --create-home --shell /bin/bash routewise
+```
+
+Install Node.js 22 (needed for the vendor CLIs):
+
+```bash
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
+node --version   # v22.x or newer
+```
+
+Install Tailscale and join your tailnet:
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+sudo tailscale set --operator=routewise   # lets the service user manage `tailscale serve`
+```
+
+**Check:** `tailscale status` lists the server, and the server can reach `https://openrouter.ai`.
+
+### Step 2 — Install Routewise
+
+```bash
+sudo mkdir -p /opt/routewise && sudo chown routewise: /opt/routewise
+sudo -iu routewise
+git clone https://github.com/Ecancan/routewise.git /opt/routewise
+cd /opt/routewise
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -e '.[dev]'
+.venv/bin/python -m pytest -q          # the test suite must pass before you continue
+```
+
+**Check:** the test run ends with `passed` and no failures.
+
+### Step 3 — Create the routing config
+
+```bash
+mkdir -p var
+cp src/routewise/data/routes.example.json var/routes.json
+```
+
+Edit `var/routes.json`. The settings that matter for a server install:
+
+```json
+{
+  "routing_mode": "subscription_pool",
+  "fallback_free_only": true,
+  "premium_enabled": false,
+  "routes": {
+    "subscription": [
+      {"provider": "openai-codex", "model": "<codex model>", "credential": "openai-codex"},
+      {"provider": "opencode-go",  "model": "glm-5.3-flash", "credential": "opencode-go"}
+    ],
+    "budget":  {"provider": "openrouter", "model": "deepseek/deepseek-v3.2"},
+    "premium": {"provider": "openai-codex", "model": "<codex model>"}
+  },
+  "allowed_hosts": ["<router-host>.<tailnet>.ts.net"]
+}
+```
+
+- `subscription` is a **priority-ordered** failover list. Use model IDs your account really has; never guess them.
+- `fallback_free_only: true` means "when every subscription fails, use only verified zero-price OpenRouter models, never a paid one".
+- `allowed_hosts` is filled in at [Step 9](#step-9--publish-privately-with-tailscale).
+
+Create the bearer token that clients will use (stored with mode `0600`, value never printed):
+
+```bash
+.venv/bin/python -m routewise.setup_token
+```
+
+**Check:** `ls -l ~/.config/routewise/` shows `routewise-token` with `-rw-------`.
+
+### Step 4 — Add the OpenRouter API key
+
+The key lives in a root-owned environment file read by systemd, never in the repository:
+
+```bash
+sudo install -d -m 0750 /etc/routewise
+sudo install -m 0640 -o root -g routewise /dev/null /etc/routewise/env
+sudoedit /etc/routewise/env   # add one line: OPENROUTER_API_KEY=sk-or-...
+```
+
+**Check:** `sudo grep -c '^OPENROUTER_API_KEY=' /etc/routewise/env` prints `1`.
+
+Add `ROUTEWISE_DASHBOARD_EMAIL=<you@example.com>` to the same file. On first start the router creates that dashboard account; set `ROUTEWISE_DASHBOARD_PASSWORD` too if you want to choose the initial password.
+
+### Step 5 — Connect the ChatGPT Codex subscription
+
+Requires a ChatGPT plan with Codex access. Routewise talks to the official `codex` CLI (`codex app-server`), so the login is the CLI's own:
+
+```bash
+sudo npm install -g @openai/codex
+sudo -iu routewise codex login --device-auth
+```
+
+Open the printed URL on any device, sign in with your ChatGPT account and enter the one-time code:
+
+```bash
+sudo -iu routewise codex login status   # "Logged in using ChatGPT"
+```
+
+Pick the model ID your account offers (`codex` → `/model`) and put it in `routes.subscription` and `routes.premium`.
+
+### Step 6 — Connect the OpenCode Go subscription
+
+Requires an active OpenCode Go plan. Routewise accepts either credential below and tries them in this order, skipping one that is refused (401/403) for an hour.
+
+**Option A — OpenCode Console sign-in (recommended):**
+
+```bash
+sudo npm install -g @opencode/console
+sudo -iu routewise opencode-console login   # device code; pick the workspace that owns the Go plan
+sudo -iu routewise opencode-console token --json >/dev/null && echo OK
+```
+
+**Option B — Go API key:**
+
+```bash
+sudo -iu routewise opencode auth login -p opencode-go   # paste the key in the prompt, not in a chat
+```
+
+The key must have **model access**. A key that returns `403 permission_error: This API key can't call models` cannot run inference — create a new key in the workspace that owns the Go plan, or use Option A.
+
+**Billing guard:** every Go response must report `billing_source: go`. Responses billed to balance or BYOK are rejected, so an Extra Usage setting can never silently charge you.
+
+**Check:** `opencode run -m opencode-go/glm-5.3-flash "Reply OK"` (as the `routewise` user) answers.
+
+### Step 7 — Connect Claude Code as a worker
+
+Requires a Claude Pro or Max plan and the official Claude Code CLI. Routewise never reads or forwards Claude credentials; it only starts the signed-in `claude` binary:
+
+```bash
+sudo -iu routewise bash -c 'curl -fsSL https://claude.ai/install.sh | bash'
+sudo ln -sf /home/routewise/.local/bin/claude /usr/local/bin/claude   # systemd does not load ~/.local/bin
+sudo -iu routewise claude          # choose "Claude account with subscription", finish browser login, then /exit
+sudo -iu routewise claude auth status    # "loggedIn": true, "authMethod": "claude.ai"
+```
+
+Enable the worker in `var/routes.json`:
+
+```json
+"claude_worker": {
+  "enabled": true,
+  "workdir": "/home/routewise/claude-workspace",
+  "workloads": ["coding", "agentic"],
+  "min_difficulty": "medium",
+  "permission_mode": "acceptEdits",
+  "allowed_tools": ["Read", "Glob", "Grep", "Edit", "Write", "Bash(git:*)", "Bash(python3:*)"],
+  "disallowed_tools": ["Bash(sudo:*)", "Bash(ssh:*)"],
+  "max_turns": 40,
+  "timeout_seconds": 3600
+}
+```
+
+- Coding and agentic tasks of medium difficulty or harder go to Claude; everything else stays on Codex / Go / OpenRouter.
+- Full access (`"permission_mode": "bypassPermissions"`, empty tool lists) lets Claude do anything the service user can — only use it on a dedicated VM and never give that user passwordless `sudo` unless you accept that.
+- For streaming clients Routewise sends a heartbeat every 15 s while Claude works, so agents do not drop the connection.
+
+**Check:** `echo "Reply exactly OK" | sudo -iu routewise claude -p --output-format json` returns `"is_error":false`.
+
+### Step 8 — Run Routewise as a systemd service
+
+Create `/etc/systemd/system/routewise.service`:
+
+```ini
+[Unit]
+Description=Routewise LLM router (loopback 127.0.0.1:8766)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=routewise
+WorkingDirectory=/opt/routewise
+EnvironmentFile=-/etc/routewise/env
+ExecStart=/bin/sh /opt/routewise/scripts/serve.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now routewise
+curl -s http://127.0.0.1:8766/health
+```
+
+**Check:** `/health` returns `{"status": "ok", ...}` and `systemctl is-active routewise` prints `active`.
+
+### Step 9 — Publish privately with Tailscale
+
+Routewise always listens on `127.0.0.1` and accepts remote requests only on an allow-listed **HTTPS DNS name on port 443**. Tailscale provides exactly that, without opening a port:
+
+```bash
+sudo -iu routewise tailscale serve --bg --https=443 http://127.0.0.1:8766
+tailscale status --self --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))'
+```
+
+Put that DNS name in `allowed_hosts` in `var/routes.json`, then restart:
+
+```bash
+sudo systemctl restart routewise
+```
+
+**Check:** from another tailnet machine, `curl https://<router-host>.<tailnet>.ts.net/health` answers, and a completion **without** the bearer token returns `401`.
+
+### Step 10 — Connect Hermes Agent and OpenCode
+
+Copy the token to each client privately (for example `scp`), save it as a file with mode `0600` and **no trailing newline**, and point the client at the router. The model is always `auto`.
+
+**Hermes Agent** — create a model-provider plugin:
+
+```yaml
+# ~/.hermes/plugins/model-providers/routewise-remote/plugin.yaml
+name: routewise-remote
+kind: model-provider
+version: 0.1.0
+description: Routewise over Tailscale; keeps auto visible.
+```
+
+```python
+# ~/.hermes/plugins/model-providers/routewise-remote/__init__.py
+from providers import register_provider
+from providers.base import ProviderProfile
+
+register_provider(ProviderProfile(
+    name="routewise-remote", display_name="Routewise (remote)",
+    base_url="https://<router-host>.<tailnet>.ts.net/v1", auth_type="api_key",
+    env_vars=("ROUTEWISE_REMOTE_API_KEY",),
+    supports_health_check=False, supports_model_listing=False,
+    fallback_models=("auto",),
+    model_capabilities={"auto": {"supports_tools": True, "context_window": 100000}},
+))
+```
+
+Add an alias in `~/.hermes/config.yaml` and the token to `~/.hermes/.env` as `ROUTEWISE_REMOTE_API_KEY`:
+
+```yaml
+model:
+  aliases:
+    routewise:
+      provider: routewise-remote
+      model: auto
+      base_url: https://<router-host>.<tailnet>.ts.net/v1
+      key_env: ROUTEWISE_REMOTE_API_KEY
+```
+
+Restart the gateway (`hermes gateway restart`) and select `/model routewise`.
+
+An optional status command: copy `integrations/hermes/routewise-status/` to `~/.hermes/plugins/routewise-status/`, set `ROUTEWISE_STATUS_URL` in `~/.hermes/.env`, run `hermes plugins enable routewise-status`, and use `/routewise`, `/routewise 7d`, `/routewise models` or `/routewise limits`.
+
+**OpenCode** — add a provider to `~/.config/opencode/opencode.json` (OpenCode 2.4+):
+
+```json
+{
+  "provider": {
+    "routewise": {
+      "name": "Routewise",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "https://<router-host>.<tailnet>.ts.net/v1",
+        "apiKey": "{file:~/.config/routewise/remote-token}",
+        "timeout": false
+      },
+      "models": { "auto": { "name": "Auto", "tool_call": true } }
+    }
+  }
+}
+```
+
+Run `opencode models | grep routewise` and select `routewise/auto`.
+
+**Check:** both clients list the `auto` model under Routewise.
+
+### Step 11 — Verify every subscription end to end
+
+A healthy `/health` proves nothing about inference. Verify each route with a real request:
+
+```bash
+TOKEN=$(cat ~/.config/routewise/remote-token)
+URL=https://<router-host>.<tailnet>.ts.net/v1/chat/completions
+curl -s "$URL" -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Write a Python one-liner that reverses a string s."}]}'
+```
+
+Then read what actually ran, on the server:
+
+```bash
+sudo journalctl -u routewise -n 30 --no-pager | grep -E 'route=|failed'
+sqlite3 ~/.config/routewise/routewise-usage.sqlite3 \
+  "select provider, model, status, route, model_reason from events where kind='inference' order by id desc limit 5"
+```
+
+| Subscription | Prompt that reaches it | Expect in the ledger |
+|---|---|---|
+| Codex | short coding question | `openai-codex … complete` |
+| OpenCode Go | same, while Codex is limited | `opencode-go … complete`, reason `failover_from_openai-codex` |
+| Claude Code | multi-step coding task ("create X, add tests, run them") | `claude-code … complete`, reason `claude_worker_delegate` |
+| OpenRouter | everything else / all subscriptions limited | `openrouter … :free complete` |
+
+Also confirm from Hermes: `hermes chat -m routewise -q 'Reply exactly OK' -Q`.
+
+---
+
+## Configuration reference
+
+Routewise reads its machine state from `var/` (git-ignored, created on first run):
+
+| File | Origin | Committed? |
 |---|---|---|
 | `var/routes.json` | copy of `routes.example.json`, then edited | no |
 | `var/capability_matrix.{json,md}` | `scripts/build_matrix.py` | no |
 | `var/dashboard-host.json` | hand-written machine label | no |
 
-`ROUTEWISE_VAR_DIR` relocates `var/`; `ROUTEWISE_CONFIG`,
-`ROUTEWISE_MATRIX`, `ROUTEWISE_STATE` and `HERMES_HOME` override the
-individual paths. Every one of them is read in `paths.py`.
+Environment overrides (read in `src/routewise/paths.py`):
 
-## Development
+- `ROUTEWISE_VAR_DIR` — relocates `var/`
+- `ROUTEWISE_CONFIG`, `ROUTEWISE_MATRIX`, `ROUTEWISE_STATE`, `HERMES_HOME` — override individual paths
 
-```bash
-pip install -e '.[dev]'
-pytest                                   # unit tests
-node --test tests/test_plugin.mjs        # OpenCode plugin (needs npm install)
-python scripts/build_matrix.py --no-probe
-```
+**Backwards compatibility:** old `JEV_ROUTER_*` / `JEV_AUTO_API_KEY` environment variables, `~/.config/jev-router`, `jev-auto-token`, `jev-auto-usage.sqlite3` and the `X-Jev-Session` / `X-Jev-Turn` headers are read when the new names are absent.
 
-Two proxy tests import Hermes's own `agent` package to cover real account
-limits; run them inside Hermes's interpreter (`scripts/serve.sh --print-python`)
-with `~/.hermes/hermes-agent` on `PYTHONPATH`.
+---
 
-### Dashboard (React + TypeScript + Vite)
+## Usage dashboard
 
-The dashboard UI lives in `dashboard/`, a separate frontend project — it is
-never a runtime dependency of the Python package, only its *build output* is.
+The React + TypeScript + Vite dashboard lives in `dashboard/` — a separate frontend project that is never a runtime dependency of the Python package; only its build output is shipped. It shows routing decisions, reasons, tokens and reported spend per provider.
 
 ```bash
 cd dashboard
@@ -108,8 +435,118 @@ npm run typecheck && npm run lint && npm test && npm run build
 npm run test:e2e        # Playwright, starts its own isolated server
 ```
 
-`npm run build` writes `index.html` and hashed `assets/` straight into
-`src/routewise/data/dashboard/`; commit that output with the source change,
-since `pip install -e .` ships it via `package-data` and never runs Node. See
-[docs/README-dashboard.md](docs/README-dashboard.md) for the full command
-reference, the serving/fallback behavior, and the API contract.
+`npm run build` writes `index.html` and hashed `assets/` into `src/routewise/data/dashboard/`; commit that output with the source change, since `pip install -e .` ships it via `package-data` and never runs Node. See [docs/README-dashboard.md](docs/README-dashboard.md) for the full command reference, serving/fallback behavior, and the API contract.
+
+---
+
+## Development
+
+```bash
+pip install -e '.[dev]'
+pytest                                   # unit tests (python)
+node --test tests/test_plugin.mjs        # OpenCode plugin (needs npm install)
+python scripts/build_matrix.py --no-probe
+```
+
+Two proxy tests import Hermes's own `agent` package; run them inside Hermes's interpreter (`scripts/serve.sh --print-python`) with `~/.hermes/hermes-agent` on `PYTHONPATH`.
+
+Available CLI commands:
+
+```bash
+routewise            # serve the loopback provider (default)
+routewise route      # route one turn via Jev
+routewise install    # register the provider with Hermes and/or OpenCode
+routewise dashboard-user   # list dashboard accounts or set a password
+```
+
+Layout:
+
+```
+src/routewise/          the package (single source of truth for behaviour)
+  paths.py              every on-disk location, in one place
+  router.py             Jev decision core (stdlib only)
+  proxy.py              loopback HTTP server, transport per route
+  pool.py               subscription-pool scoring
+  catalog.py            OpenRouter model catalog + benchmarks
+  ledger.py             SQLite usage ledger
+  auth_health.py        credential exhaustion tracking
+  management.py         authenticated dashboard API
+  install.py            provider registration
+  setup_token.py        loopback bearer token
+  cli.py                routewise {serve,route,install,dashboard-user}
+  data/                 tracked defaults: routes.example.json, dashboard.html
+  data/dashboard/       committed React dashboard build
+dashboard/              React + TypeScript + Vite source (own package.json)
+scripts/                serve.sh, build_matrix, smoke tests
+tests/                  unit tests + OpenCode plugin test
+deploy/                 LaunchAgent plist template, systemd unit
+integrations/           Hermes provider plugin, OpenCode plugin
+docs/                   dashboard and operational notes
+var/                    machine state, git-ignored
+```
+
+---
+
+## Privacy and security
+
+- Router bound to `127.0.0.1`; no LAN or internet port; Tailscale `serve` only (never `funnel`).
+- Bearer token required for every request, even inside the tailnet.
+- OpenRouter key only in `/etc/routewise/env`; vendor logins only in the service user's home.
+- Claude worker permissions scoped to what you accept the service user can do.
+- `fallback_free_only` on, so failover never spends paid API credit silently.
+- Back up `var/routes.json` before edits; the service reads it at start.
+
+**Prompt data:** the first 4,000 characters of each new prompt go to the routing decision model (OpenRouter `typesafe/jev-1.13` by default); the full conversation goes to the provider that serves the turn. Don't use `auto` for confidential prompts.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `403 loopback host required` from a remote client | Host not in `allowed_hosts`, or not HTTPS on 443 | Add the exact tailnet DNS name, restart the service |
+| `401` on every request | Wrong or newline-terminated token file | Rewrite the token file without a trailing newline |
+| Log: `Subscription openai-codex failed … degrading to budget route` | Codex not logged in or usage limit reached | `codex login status`; wait for the reset time |
+| Go: `This API key can't call models` | Key without inference permission | New key with model access, or Console sign-in (Step 6A) |
+| `claude: command not found` in the service | `~/.local/bin` not on the systemd `PATH` | Symlink to `/usr/local/bin/claude` |
+| Claude worker reports `status 401` | Claude Code login expired | `claude` → log in again |
+| Agent drops long Claude tasks | Non-streaming client | Use streaming (default in Hermes/OpenCode) or raise the client timeout |
+| Every answer comes from a `:free` model | All subscriptions failing | Check the ledger `status='error'` rows per provider |
+
+---
+
+## Upgrading from "Jev Auto"
+
+Old names keep working — `JEV_ROUTER_*`/`JEV_AUTO_API_KEY` environment variables, `~/.config/jev-router`, `jev-auto-token`, `jev-auto-usage.sqlite3` and the `X-Jev-Session` / `X-Jev-Turn` headers are read when the new ones are absent.
+
+---
+
+## FAQ
+
+**Is this an OpenAI-compatible proxy?**
+Yes. Routewise serves `/v1/chat/completions` (streaming and tool calls) and `/v1/models` with a single model, `auto`. Any OpenAI-compatible client can use it.
+
+**Can I use my Claude subscription as a normal model through the router?**
+No. Routewise does not reuse Claude subscription credentials as an API. It runs the official Claude Code CLI as a worker that completes tasks with its own tools and returns a report.
+
+**What happens when a subscription runs out?**
+The request fails over to the next subscription, then to OpenRouter. The exhausted credential is skipped until its reported reset time.
+
+**Do clients need the subscription logins?**
+No. Clients only need the Routewise URL and bearer token; all subscriptions stay on the server.
+
+**Does it work without Tailscale?**
+Routewise only accepts allow-listed HTTPS DNS names on port 443 besides loopback. Any TLS reverse proxy that presents such a name works, but Tailscale is the tested, zero-open-port setup.
+
+**Which data leaves the server?**
+The first 4,000 characters of new prompts go to the routing decision model; the full conversation goes to whichever provider serves the turn. The usage ledger stores metadata only, never prompt text.
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+---
+
+**Routewise** — self-hosted LLM router • OpenAI-compatible proxy • Codex • Claude Code • OpenCode Go • OpenRouter fallback • Tailscale private serving • Hermes Agent • OpenCode

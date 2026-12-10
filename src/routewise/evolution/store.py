@@ -172,6 +172,37 @@ def fetch_outcomes(db, since_ts: float = 0, until_ts: float | None = None) -> li
     ]
 
 
+# Live turn labels (turn_outcomes) mapped onto the first-pass vocabulary that
+# metrics.py counts. weak_accept (user moved on without complaint) counts as
+# accepted here; the plan's open decision #1 suggests 0.5 weight instead.
+LIVE_TO_FIRST_PASS = {
+    "accepted": "accepted",
+    "weak_accept": "accepted",
+    "rejected": "rejected_rework",
+    "continued": "unknown",
+    "abstain": "unknown",
+}
+
+
+def fetch_first_pass_rows(db, since_ts: float = 0) -> list[dict]:
+    """Rows for evolution.metrics: live turn_outcomes (mapped labels) plus any
+    importer rows in outcomes whose turn_id is not already a live turn."""
+    rows = []
+    for provider, model, workload, label, positive, ts in db.execute(
+            "SELECT provider, model, workload, label, positive_reasoning, ts "
+            "FROM turn_outcomes WHERE ts >= ?", (int(since_ts),)):
+        rows.append({"provider": provider, "model": model, "workload": workload,
+                     "label": LIVE_TO_FIRST_PASS.get(label, "unknown"),
+                     "positive_reasoning": bool(positive), "answer_ts": ts})
+    for provider, model, workload, label, positive, ts in db.execute(
+            "SELECT provider, model, workload, label, positive_reasoning, answer_ts "
+            "FROM outcomes WHERE answer_ts >= ? AND turn_id NOT IN "
+            "(SELECT turn_id FROM turn_outcomes)", (int(since_ts),)):
+        rows.append({"provider": provider, "model": model, "workload": workload,
+                     "label": label, "positive_reasoning": bool(positive), "answer_ts": ts})
+    return rows
+
+
 def fetch_outcomes_in_window(since_ts: float, until_ts: float | None = None) -> list[dict]:
     """Convenience: open the real (or HERMES_HOME-sandboxed-in-tests) store and read."""
     with closing(connect()) as db:

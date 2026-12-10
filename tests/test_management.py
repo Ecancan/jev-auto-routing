@@ -314,3 +314,36 @@ class MigrationAndUsageTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ClaudeLimitsTests(ManagementHTTPTests):
+    """Claude Code runs on the Claude plan: /api/limits shows it once."""
+
+    def _limits(self, cfg_patch, data):
+        self.handler.cfg = {**self.handler.cfg, **cfg_patch}
+        seen = []
+
+        def fake(providers=None, ttl=120):
+            seen.append(tuple(providers))
+            return {p: data[p] for p in providers if p in data}
+        with patch.object(proxy, "real_limits", side_effect=fake), \
+             patch.object(proxy.catalog, "openrouter_limits", return_value=None):
+            code, body, _ = self.request("/api/limits")
+        self.assertEqual(code, 200)
+        return json.loads(body), seen[0]
+
+    def test_claude_plan_is_reported_once_when_the_pool_has_claude(self):
+        win = [{"label": "Claude 5h", "used_percent": 49.0, "reset_at": None}]
+        cfg = {"pool": {"target_share": {"openai-codex": 0.5, "anthropic": 0.5}},
+               "claude_worker": {"enabled": True}}
+        out, asked = self._limits(cfg, {"anthropic": win, "claude-code": win, "openai-codex": []})
+        self.assertNotIn("claude-code", asked)
+        self.assertIn("anthropic", out)
+        self.assertNotIn("claude-code", out)
+
+    def test_worker_only_install_still_shows_the_claude_windows(self):
+        win = [{"label": "Claude 5h", "used_percent": 10.0, "reset_at": None}]
+        cfg = {"pool": {"target_share": {"openai-codex": 1.0}}, "claude_worker": {"enabled": True}}
+        out, asked = self._limits(cfg, {"claude-code": win})
+        self.assertIn("claude-code", asked)
+        self.assertEqual(out["claude-code"], win)

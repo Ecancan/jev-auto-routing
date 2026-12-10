@@ -851,11 +851,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/limits"):
             cfg = self.get_config() or {}
             providers = tuple((cfg.get("pool") or {}).get("target_share", {}).keys() or ("openai-codex",))
-            if claude_worker.enabled(cfg) and "claude-code" not in providers:
-                providers += ("claude-code",)
+            # Claude Code runs on the Claude plan: one subscription, one set of windows.
+            # Report it once, under the pool name (anthropic -> "Claude"), never twice.
+            if claude_worker.enabled(cfg) and not {CLAUDE_POOL_PROVIDER, claude_worker.PROVIDER} & set(providers):
+                providers += (claude_worker.PROVIDER,)
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             ttl = 0 if query.get("refresh") else 120
             data = dict(real_limits(providers=providers, ttl=ttl))
+            if CLAUDE_POOL_PROVIDER in data:
+                data.pop(claude_worker.PROVIDER, None)
             credits = catalog.openrouter_limits(self.key)
             if credits:
                 data["openrouter"] = credits

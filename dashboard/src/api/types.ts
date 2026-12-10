@@ -86,6 +86,8 @@ export interface ActivityResponse {
   next_before_id: number | null
   facets: { machine: Facet[]; harness: Facet[]; provider: Facet[] }
   clients: ClientModelRow[]
+  // False for anonymous viewers: error_detail is blanked until sign-in.
+  details_visible?: boolean
 }
 
 export interface ActivityFilters {

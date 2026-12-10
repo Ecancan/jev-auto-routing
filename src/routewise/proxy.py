@@ -131,6 +131,18 @@ def error_detail(exc, failover_to=None):
     return scrub(text)
 
 
+def redact_details(handler, data, key):
+    """Activity/stats are public reads; failure messages (stderr tails, upstream
+    error text) are operator diagnostics, shown to signed-in users only."""
+    visible = management.authorized(handler)
+    data["details_visible"] = visible
+    if not visible:
+        for event in data.get(key) or ():
+            if event.get("error_detail"):
+                event["error_detail"] = ""
+    return data
+
+
 def _elapsed_ms(started):
     return int((time.monotonic() - started) * 1000)
 
@@ -778,7 +790,7 @@ class Handler(BaseHTTPRequestHandler):
                 before = int(before) if before else None
             except ValueError:
                 return self.send_json(400, {"error": {"message": "limit, before_id and days must be integers"}})
-            return self.send_json(200, ledger.activity(filters, limit=limit, before_id=before, days=days))
+            return self.send_json(200, redact_details(self, ledger.activity(filters, limit=limit, before_id=before, days=days), "events"))
         if self.path == "/api/stats":
             import socket
             stats = ledger.snapshot()
@@ -788,7 +800,7 @@ class Handler(BaseHTTPRequestHandler):
                 machine = '—'
             stats['identity'] = {'machine': machine, 'hostname': socket.gethostname(),
                                  'routing_mode': self.get_config().get('routing_mode', 'legacy')}
-            return self.send_json(200, stats)
+            return self.send_json(200, redact_details(self, stats, "recent"))
         if self.path == "/api/config":
             return self.send_json(200, self.get_config())
         if self.path == "/api/matrix":

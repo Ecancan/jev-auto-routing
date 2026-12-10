@@ -218,3 +218,20 @@ def test_failures_are_not_cached(worker, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "ok")
     assert cw.complete(body, "claude-code", "retry3", cfg)["choices"][0]["message"]["content"].startswith("DONE")
     assert len(calls()) == 2
+
+
+def test_replaced_history_of_same_length_starts_fresh_session(worker):
+    cfg, calls = worker
+    r1 = cw.complete({"messages": msgs(("user", "write a parser"))}, "claude-code", "s9", cfg)
+    cw.complete({"messages": msgs(("user", "summary of earlier work")) + [r1["choices"][0]["message"],
+                 {"role": "user", "content": "continue"}]}, "claude-code", "s9", cfg)
+    second = calls()[1]
+    assert "--resume" not in second["args"] and "summary of earlier work" in second["prompt"]
+
+
+def test_resume_does_not_skip_a_message_when_the_reply_was_lost(worker):
+    cfg, calls = worker
+    first = msgs(("user", "write a parser"))
+    cw.complete({"messages": first}, "claude-code", "s10", cfg)
+    cw.complete({"messages": first + msgs(("user", "are you there"))}, "claude-code", "s10", cfg)
+    assert "are you there" in calls()[1]["prompt"] and "--resume" in calls()[1]["args"]

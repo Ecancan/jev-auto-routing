@@ -12,7 +12,9 @@ Design rules
 * No OAuth token is read, copied or forwarded; only the binary is executed.
 * The harness's tool schemas are ignored: Claude never returns ``tool_calls``.
 * Session continuity: the router session id maps to a Claude Code session id
-  (``--resume``); only messages added since the last Claude turn are sent.
+  (``--resume``); only messages added since the last Claude turn are sent. If
+  the earlier history no longer matches (the harness compacted or replaced it),
+  a new session gets the whole conversation instead.
 * Fails closed with ``ClaudeWorkerError`` (carrying an HTTP-like status) so the
   proxy can fail over to the next subscription candidate.
 """
@@ -45,7 +47,7 @@ DEFAULTS = {
     "timeout_seconds": 3600,     # streaming clients stay alive via proxy heartbeats
     "workloads": ["coding", "agentic"],   # Jev workloads delegated to the worker
     "min_difficulty": "medium",           # simple|medium|hard
-    "max_transcript_chars": 24000,
+    "max_transcript_chars": 400000,
     "max_result_chars": 60000,
 }
 DIFFICULTY_RANK = {"simple": 0, "easy": 0, "medium": 1, "moderate": 1, "hard": 2, "complex": 2}
@@ -131,23 +133,90 @@ def _text(message):
     return ""
 
 
+TOOL_ARGS_CHARS = 2000
+OLD_TOOL_RESULT_CHARS = 2000
+OMITTED = "\n[... %d characters omitted ...]\n"
+
+
+def _clip(text, limit):
+    """Keep the head and the tail of an oversized text."""
+    if len(text) <= limit:
+        return text
+    keep = max(limit - 50, 0)
+    head = keep // 2
+    return text[:head] + OMITTED % (len(text) - keep) + text[len(text) - (keep - head):]
+
+
+def _call_summary(call):
+    func = call.get("function") or {}
+    args = func.get("arguments")
+    if args and not isinstance(args, str):
+        args = json.dumps(args, ensure_ascii=False)
+    return "%s(%s)" % (func.get("name", "?"), _clip(args or "", TOOL_ARGS_CHARS))
+
+
 def render(messages, start, limit):
-    """Render messages[start:] as a transcript; the final user turn is the TASK."""
-    lines = []
+    """Render messages[start:] as a transcript; the final user turn is the TASK.
+
+    A fresh session (``start == 0``) also gets the harness's system prompt. Over
+    ``limit``, old tool results are shortened first; after that the oldest
+    messages are dropped, but never the system prompt, the first user request or
+    the latest message."""
+    system, blocks = [], []          # blocks: (role, text)
     for m in messages[start:]:
         role = m.get("role")
-        if role in ("system", "developer"):
-            continue
         text = _text(m).strip()
+        if role in ("system", "developer"):
+            if start == 0 and text:
+                system.append(text)
+            continue
         if m.get("tool_calls"):
-            calls = ", ".join(c.get("function", {}).get("name", "?") for c in m["tool_calls"])
+            calls = ", ".join(_call_summary(c) for c in m["tool_calls"])
             text = (text + "\n" if text else "") + f"[requested tools: {calls}]"
         if not text:
             continue
         label = {"user": "USER", "assistant": "ASSISTANT", "tool": "TOOL RESULT", "function": "TOOL RESULT"}.get(role, role.upper())
-        lines.append(f"{label}: {text}")
-    out = "\n\n".join(lines)
-    return out[-limit:] if len(out) > limit else out
+        blocks.append((role, f"{label}: {text}"))
+    if not blocks:
+        return ""
+    head = []
+    if system:
+        head.append("SUPERVISOR'S SYSTEM PROMPT (background; the tools it mentions are not yours):\n"
+                    + "\n\n".join(system))
+    texts = [t for _, t in blocks]
+
+    def size(parts):
+        return sum(len(p) + 2 for p in parts)
+
+    for i, (role, text) in enumerate(blocks[:-1]):
+        if size(head + texts) <= limit:
+            break
+        if role in ("tool", "function"):
+            texts[i] = _clip(text, OLD_TOOL_RESULT_CHARS)
+    if size(head + texts) <= limit:
+        return "\n\n".join(head + texts)
+
+    head = [_clip(h, limit // 4) for h in head]
+    last = _clip(texts[-1], limit // 2)
+    first = next((i for i, (role, _) in enumerate(blocks[:-1]) if role == "user"), None)
+    opening = [_clip(texts[first], limit // 8)] if first is not None else []
+    room = limit - size(head + opening + [last]) - 80
+    recent, i = [], len(blocks) - 2
+    while i >= 0 and i != first and len(texts[i]) + 2 <= room:
+        room -= len(texts[i]) + 2
+        recent.insert(0, texts[i])
+        i -= 1
+    dropped = len(blocks) - 1 - len(recent) - len(opening)
+    gap = ["[... %d earlier messages omitted to fit the context limit ...]" % dropped] if dropped else []
+    return "\n\n".join(head + opening + gap + recent + [last])
+
+
+def _fingerprint(messages):
+    """Identifies the history a Claude session has already seen. Only the start
+    of each message counts, so harnesses may append per-request context."""
+    seen = [(m.get("role"), _text(m).strip()[:200]) for m in messages
+            if m.get("role") not in ("system", "developer")]
+    return hashlib.sha256(json.dumps(seen, ensure_ascii=False).encode()).hexdigest()
 
 
 SYSTEM_NOTE = (
@@ -222,8 +291,13 @@ def _run(body, model, sid, cfg):
         state = _load().get(sid) or {}
     resume = state.get("claude_session")
     consumed = state.get("consumed", 0) if resume else 0
-    if consumed > len(messages):      # harness compacted/reset history: start fresh
-        resume, consumed = None, 0
+    # ``consumed`` counts the messages sent plus Claude's own reply.
+    sent = max(consumed - 1, 0)
+    if consumed > len(messages) or (resume and state.get("history")
+                                    and state["history"] != _fingerprint(messages[:sent])):
+        resume, consumed = None, 0    # harness compacted/reset history: start fresh
+    elif resume and consumed and messages[consumed - 1].get("role") != "assistant":
+        consumed -= 1                 # the reply never reached the history; skip nothing
     prompt = render(messages, consumed, wcfg["max_transcript_chars"])
     if not prompt.strip():
         raise ClaudeWorkerError("nothing to send to claude worker", 400)
@@ -270,7 +344,8 @@ def _run(body, model, sid, cfg):
     result = data["result"][: int(wcfg["max_result_chars"])]
     with _LOCK:
         db = _load()
-        db[sid] = {"claude_session": session, "consumed": len(messages) + 1, "ts": int(time.time())}
+        db[sid] = {"claude_session": session, "consumed": len(messages) + 1,
+                   "history": _fingerprint(messages), "ts": int(time.time())}
         for key in [k for k, v in db.items() if time.time() - v.get("ts", 0) > 7 * 86400]:
             db.pop(key, None)
         _save(db)

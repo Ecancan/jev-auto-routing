@@ -237,25 +237,15 @@ def complete(body: dict, model: str) -> dict:
         thread_id = thread['thread']['id']
         selected_model = thread['model']
 
-        # Start a turn with the user message.
-        user_msg = next((m for m in body.get('messages', [])
-                         if m.get('role') == 'user'), None)
-        if not user_msg:
-            raise ValueError('No user message in body')
-        content = user_msg.get('content', '')
-        if isinstance(content, list):
-            text = ' '.join(part.get('text', '') for part in content
-                            if isinstance(part, dict))
-        else:
-            text = str(content)
+        # The thread is new on every request, so the whole conversation has to be
+        # replayed: earlier messages go in as history, the new one starts the turn.
+        history, turn_input = _conversation_from_body(body)
+        if history:
+            server.request('thread/inject_items', {'threadId': thread_id, 'items': history})
 
         turn = server.request('turn/start', {
             'threadId': thread_id,
-            'input': [{
-                'type': 'text',
-                'text': text,
-                'text_elements': []
-            }],
+            'input': turn_input,
             'toolChoice': body.get('tool_choice', 'auto'),
             'maxTokens': body.get('max_tokens'),
             'temperature': body.get('temperature'),
@@ -344,11 +334,103 @@ def _tools_from_body(body: dict) -> list:
 
 
 def _system_messages_from_body(body: dict) -> str:
-    system = []
-    for msg in body.get('messages', []):
-        if msg.get('role') == 'system':
-            system.append(msg.get('content', ''))
-    return '\n\n'.join(system)
+    return '\n\n'.join(_content_text(msg.get('content'))
+                       for msg in body.get('messages', [])
+                       if msg.get('role') in ('system', 'developer'))
+
+
+def _content_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return '\n'.join(part.get('text', '') for part in content
+                         if isinstance(part, dict) and isinstance(part.get('text'), str))
+    return ''
+
+
+def _image_url(part) -> str:
+    if not isinstance(part, dict) or part.get('type') != 'image_url':
+        return ''
+    image = part.get('image_url')
+    return (image.get('url') if isinstance(image, dict) else image) or ''
+
+
+def _user_input(content) -> list:
+    """OpenAI user content -> app-server ``UserInput`` list for turn/start."""
+    out = []
+    text = _content_text(content)
+    if text:
+        out.append({'type': 'text', 'text': text, 'text_elements': []})
+    if isinstance(content, list):
+        out += [{'type': 'image', 'url': _image_url(p)} for p in content if _image_url(p)]
+    return out
+
+
+def _message_item(role: str, content) -> Optional[dict]:
+    """One chat message as a raw Responses API item."""
+    parts = []
+    text = _content_text(content)
+    if text:
+        parts.append({'type': 'output_text' if role == 'assistant' else 'input_text', 'text': text})
+    if role == 'user' and isinstance(content, list):
+        parts += [{'type': 'input_image', 'image_url': _image_url(p)} for p in content if _image_url(p)]
+    return {'type': 'message', 'role': role, 'content': parts} if parts else None
+
+
+def _history_items(messages: list) -> list:
+    """Chat Completions history -> Responses API items, in order.
+
+    The API rejects a call without an output and an output without a call
+    (both happen when a harness trims history), so those are patched up
+    rather than dropped."""
+    items = []
+    pending = []  # call ids still waiting for their output
+
+    def close_pending():
+        for call_id in pending:
+            items.append({'type': 'function_call_output', 'call_id': call_id,
+                          'output': '[no result recorded]'})
+        pending.clear()
+
+    for msg in messages:
+        role = msg.get('role')
+        if role in ('tool', 'function'):
+            call_id = msg.get('tool_call_id')
+            text = _content_text(msg.get('content'))
+            if call_id in pending:
+                pending.remove(call_id)
+                items.append({'type': 'function_call_output', 'call_id': call_id, 'output': text})
+            else:
+                items.append(_message_item('user', '[earlier tool result]\n' + text))
+            continue
+        close_pending()
+        item = _message_item(role, msg.get('content'))
+        if item:
+            items.append(item)
+        if role == 'assistant':
+            for call in msg.get('tool_calls') or []:
+                func = call.get('function') or {}
+                call_id = call.get('id') or 'call_%d' % len(items)
+                items.append({'type': 'function_call', 'call_id': call_id,
+                              'name': func.get('name') or 'unknown',
+                              'arguments': _arguments_json(func.get('arguments'))})
+                pending.append(call_id)
+    close_pending()
+    return items
+
+
+def _conversation_from_body(body: dict) -> tuple:
+    """(history items, turn input). A trailing user message starts the turn;
+    after a tool result the turn input is empty and the model just continues."""
+    messages = [m for m in body.get('messages', [])
+                if m.get('role') not in ('system', 'developer')]
+    if not messages:
+        raise ValueError('No user message in body')
+    if messages[-1].get('role') == 'user':
+        turn_input = _user_input(messages[-1].get('content'))
+        if turn_input:
+            return _history_items(messages[:-1]), turn_input
+    return _history_items(messages), []
 
 
 def _tool_call_from_request(params: dict) -> dict:

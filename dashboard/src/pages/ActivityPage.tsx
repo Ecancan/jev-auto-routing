@@ -154,17 +154,19 @@ export function ActivityPage() {
           <Empty>{data.total === 0 && !active ? 'No calls recorded in this period' : 'Nothing matches these filters'}</Empty>
         ) : (
           <>
-            <Table>
+            {/* Fixed layout: long model, client or reason text truncates in its
+                column instead of widening the table past the card. */}
+            <Table className="min-w-[880px] table-fixed">
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
-                  <TableHead className="w-28 pl-5">Time</TableHead>
-                  <TableHead className="w-56">Client</TableHead>
+                  <TableHead className="w-32 pl-5">Time</TableHead>
+                  <TableHead className="w-40">Client</TableHead>
                   <TableHead>Route</TableHead>
-                  <TableHead className="w-24">Kind</TableHead>
-                  <TableHead>Reason</TableHead>
-                  <TableHead className="w-32 text-right">Tokens in / out</TableHead>
-                  <TableHead className="w-24 text-right">Cost</TableHead>
-                  <TableHead className="w-40 pr-5">Status</TableHead>
+                  <TableHead className="w-20">Kind</TableHead>
+                  <TableHead className="w-32">Reason</TableHead>
+                  <TableHead className="w-36 text-right">Tokens in / out</TableHead>
+                  <TableHead className="w-20 text-right">Cost</TableHead>
+                  <TableHead className="w-32 pr-5">Status</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -275,7 +277,7 @@ function ClientIcon({ os, className }: { os?: string; className?: string }) {
 function ClientLabel({ machine, harness, version, os }: { machine?: string; harness?: string; version?: string; os?: string }) {
   if (!machine && !harness) return <span className="text-[13px] text-muted-foreground">Not recorded</span>
   return (
-    <span className="inline-flex min-w-0 items-center gap-2" title={[machine, os, harness && `${harness} ${version ?? ''}`].filter(Boolean).join(' · ')}>
+    <span className="flex min-w-0 items-center gap-2" title={[machine, os, harness && `${harness} ${version ?? ''}`].filter(Boolean).join(' · ')}>
       <ClientIcon os={os} />
       <span className="min-w-0 truncate text-[13px]">
         {machineLabel(machine ?? '')}
@@ -438,21 +440,21 @@ function EventRow({ event, onClient, onDetails }: { event: RecentEvent; onClient
   return (
     <TableRow>
       <TableCell className="pl-5 font-mono text-[12px] text-muted-foreground tabular">{formatTimestamp(event.ts)}</TableCell>
-      <TableCell className="max-w-56">
+      <TableCell className="overflow-hidden">
         <button
           type="button"
           onClick={onClient}
-          className="max-w-full rounded-sm text-left hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          className="flex max-w-full rounded-sm text-left hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           title="Filter by this client"
         >
           <ClientLabel machine={event.client_machine} harness={event.client_harness} version={event.client_version} os={event.client_os} />
         </button>
       </TableCell>
-      <TableCell className="max-w-[300px]">
+      <TableCell className="overflow-hidden">
         <RoutePath provider={event.provider} model={event.model} />
       </TableCell>
       <TableCell className="text-[13px] text-subtle">{event.kind === 'decision' ? 'Decision' : 'Inference'}</TableCell>
-      <TableCell className="max-w-[240px]">
+      <TableCell className="overflow-hidden">
         {reason ? (
           <Tooltip>
             <TooltipTrigger asChild>

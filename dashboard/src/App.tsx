@@ -175,7 +175,8 @@ export default function App() {
           )}
         </SidebarFooter>
       </Sidebar>
-      <SidebarInset>
+      {/* min-w-0: wide tables scroll inside their own card, never the whole page. */}
+      <SidebarInset className="min-w-0">
         <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b bg-background/90 px-6 backdrop-blur">
           <SidebarTrigger className="-ml-2 md:hidden" />
           <span className="font-mono text-[12px] text-muted-foreground">{stats.data?.identity?.hostname ?? ''}</span>

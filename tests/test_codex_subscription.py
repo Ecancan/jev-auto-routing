@@ -51,6 +51,9 @@ def test_complete_uses_native_subscription_and_returns_chat_completion():
                 raise ValueError(f'Expected {method} got {n["method"]}')
             return n['params']
 
+        def wait_turn(self):
+            return {'completed': self.wait_for('turn/completed'), 'tool_calls': [], 'agent_text': ''}
+
         def close(self):
             pass
 
@@ -97,8 +100,64 @@ def test_complete_without_dynamic_tools():
     assert _tools_from_body({'messages': []}) == []
     assert _tools_from_body({'tools': None}) == []
     assert _tools_from_body({'tools': [{'function': {'name': 'search', 'description': '', 'parameters': {}}}]}) == [
-        {'name': 'search', 'description': '', 'parameters': {}, 'toolType': 'FunctionTool'}
+        {'type': 'function', 'name': 'search', 'description': '',
+         'inputSchema': {'type': 'object', 'properties': {}}}
     ]
+
+
+def test_dynamic_tools_match_app_server_schema():
+    """codex app-server rejects thread/start without `inputSchema`
+    (RPC -32600 "missing field `inputSchema`")."""
+    from routewise.codex_subscription import _tools_from_body
+    params = {'type': 'object', 'properties': {'q': {'type': 'string'}}, 'required': ['q']}
+    [spec] = _tools_from_body({'tools': [{'type': 'function', 'function': {
+        'name': 'search', 'description': 'Search', 'parameters': params}}]})
+    assert spec == {'type': 'function', 'name': 'search', 'description': 'Search', 'inputSchema': params}
+    assert 'parameters' not in spec and 'toolType' not in spec
+
+
+def test_tool_call_server_request_becomes_openai_tool_calls():
+    """Newer app-servers send dynamic tool calls as an `item/tool/call`
+    request and block; the adapter must return them as tool_calls."""
+    import routewise.codex_subscription as codex
+
+    srv = codex._Server.__new__(codex._Server)
+    srv._event_queue = codex.queue.Queue()
+    srv.usage = {}
+    for ev in (
+        {'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {'last': {'inputTokens': 9, 'outputTokens': 3}}}},
+        {'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'Checking.'}}},
+        {'id': 5, 'method': 'item/tool/call', 'params': {'callId': 'call_a', 'tool': 'get_weather',
+                                                        'arguments': {'city': 'Istanbul'}, 'threadId': 't', 'turnId': 'u'}},
+        {'id': 6, 'method': 'item/tool/call', 'params': {'callId': 'call_b', 'tool': 'get_weather',
+                                                        'arguments': {'city': 'Ankara'}, 'threadId': 't', 'turnId': 'u'}},
+    ):
+        srv._event_queue.put(ev)
+    out = srv.wait_turn(timeout=1, drain=0.05)
+    assert out['completed'] is None
+    assert [c['callId'] for c in out['tool_calls']] == ['call_a', 'call_b']
+    assert out['agent_text'] == 'Checking.'
+    assert srv.usage == {'inputTokens': 9, 'outputTokens': 3}
+
+    class MockServer:
+        usage = {'inputTokens': 9, 'outputTokens': 3}
+        def request(self, m, p):
+            return {'initialize': {}, 'account/read': {'account': {'type': 'chatgpt'}},
+                    'thread/start': {'thread': {'id': 't'}, 'model': 'gpt-x'},
+                    'turn/start': {'turn': {'id': 'u'}}}[m]
+        def wait_turn(self): return out
+        def close(self): pass
+
+    with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('routewise.codex_subscription.shutil.which', return_value='/usr/bin/codex'):
+        result = codex.complete({'messages': [{'role': 'user', 'content': 'weather?'}],
+                                 'tools': [{'function': {'name': 'get_weather', 'parameters': {}}}]}, 'gpt-x')
+    choice = result['choices'][0]
+    assert choice['finish_reason'] == 'tool_calls'
+    assert choice['message']['content'] == 'Checking.'
+    calls = choice['message']['tool_calls']
+    assert [c['id'] for c in calls] == ['call_a', 'call_b']
+    assert json.loads(calls[1]['function']['arguments']) == {'city': 'Ankara'}
+    assert result['usage']['total_tokens'] == 12
 
 
 def test_system_messages_extraction():
@@ -151,6 +210,8 @@ def test_works_with_tool_calls():
             }}}]
         def request(self, m, p): return self.responses[m]
         def wait_for(self, m): return self.queue.pop(0)['params']
+        def wait_turn(self):
+            return {'completed': self.queue.pop(0)['params'], 'tool_calls': [], 'agent_text': ''}
         def close(self): pass
 
     with patch.object(codex, '_Server', Mock(return_value=MockServer())), patch('routewise.codex_subscription.shutil.which', return_value='/usr/bin/codex'):

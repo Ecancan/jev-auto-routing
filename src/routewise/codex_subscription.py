@@ -102,6 +102,43 @@ class _Server:
             if recv.get('method') == method:
                 return recv.get('params', {})
 
+    def wait_turn(self, timeout: float = 15.0, drain: float = 0.5) -> dict:
+        """Run the turn until it completes or the model calls a dynamic tool.
+
+        Newer codex app-servers deliver dynamic tool calls as a server->client
+        JSON-RPC *request* (`item/tool/call`) and block until the client
+        answers.  Routewise does not execute tools itself: it hands the call
+        back to its caller as OpenAI `tool_calls`, so it stops the turn here
+        (the thread is ephemeral and the process is closed afterwards).
+
+        Returns {'completed': params|None, 'tool_calls': [params...],
+                 'agent_text': str}.
+        """
+        out = {'completed': None, 'tool_calls': [], 'agent_text': ''}
+        wait = timeout
+        while True:
+            try:
+                recv = self._event_queue.get(timeout=wait)
+            except queue.Empty:
+                if out['tool_calls']:
+                    return out
+                raise TimeoutError('Expected turn/completed but nothing arrived')
+            method = recv.get('method')
+            params = recv.get('params', {}) or {}
+            if method == 'thread/tokenUsage/updated':
+                self.usage = params.get('tokenUsage', {}).get('last', {})
+            elif method == 'item/completed':
+                item = params.get('item') or {}
+                if item.get('type') == 'agentMessage' and item.get('text'):
+                    out['agent_text'] = item['text']
+            elif method == 'item/tool/call' and 'id' in recv:
+                out['tool_calls'].append(params)
+                # Parallel calls arrive back to back; collect them briefly.
+                wait = drain
+            elif method == 'turn/completed':
+                out['completed'] = params
+                return out
+
     def close(self):
         if self._proc.poll() is None:
             self._proc.terminate()
@@ -180,19 +217,25 @@ def complete(body: dict, model: str) -> dict:
         })
         turn_id = turn['turn']['id']
 
-        # Wait for completion.
-        completed = server.wait_for('turn/completed')
-        if completed.get('turn', {}).get('id') != turn_id:
-            raise RuntimeError('Turn ID mismatch')
-        if completed['turn'].get('status', 'completed') != 'completed':
-            err = (completed['turn'].get('error') or {}).get('message', '')
-            raise RuntimeError('Codex turn failed: ' + err[:200])
-        items = completed.get('turn', {}).get('items', [])
-        agent = _find_agent_message(items)
-        assistant_text = agent.get('text', '') if agent else ''
-        tool_calls = [item for item in items
-                      if item.get('type') == 'toolCall'
-                      and item.get('toolCallType') == 'function']
+        # Run the turn until it completes or asks for a dynamic tool.
+        result = server.wait_turn()
+        completed = result['completed']
+        if completed is None:
+            agent = ({'type': 'agentMessage', 'text': result['agent_text']}
+                     if result['agent_text'] else None)
+            tool_calls = [_tool_call_from_request(p) for p in result['tool_calls']]
+        else:
+            if completed.get('turn', {}).get('id') != turn_id:
+                raise RuntimeError('Turn ID mismatch')
+            if completed['turn'].get('status', 'completed') != 'completed':
+                err = (completed['turn'].get('error') or {}).get('message', '')
+                raise RuntimeError('Codex turn failed: ' + err[:200])
+            items = completed.get('turn', {}).get('items', [])
+            agent = _find_agent_message(items)
+            # Older app-servers reported tool calls as turn items.
+            tool_calls = [item for item in items
+                          if item.get('type') == 'toolCall'
+                          and item.get('toolCallType') == 'function']
 
         # Build OpenAI‑like response.
         choices = []
@@ -208,16 +251,17 @@ def complete(body: dict, model: str) -> dict:
                     'type': 'function',
                     'function': {
                         'name': item.get('function', {}).get('name'),
-                        'arguments': json.dumps(item.get('function', {}).get('arguments', {}))
+                        'arguments': _arguments_json(item.get('function', {}).get('arguments', {}))
                     }
                 } for item in tool_calls if item.get('function')]
             choices.append({
                 'index': 0,
                 'message': message,
-                'finish_reason': 'stop'
+                'finish_reason': 'tool_calls' if tool_calls else 'stop'
             })
 
-        usage = getattr(server, 'usage', None) or completed.get('turn', {}).get('tokenUsage', {})
+        usage = (getattr(server, 'usage', None)
+                 or (completed or {}).get('turn', {}).get('tokenUsage', {}))
         return {
             'id': f"chatcmpl-{turn_id[:28]}",
             'object': 'chat.completion',
@@ -242,11 +286,13 @@ def _tools_from_body(body: dict) -> list:
     dynamic = []
     for tool in tools:
         func = tool.get('function', {})
+        # codex app-server DynamicToolSpec (FunctionDynamicToolSpec):
+        # required keys are type, name, description and inputSchema.
         dynamic.append({
+            'type': 'function',
             'name': func.get('name'),
-            'description': func.get('description', ''),
-            'parameters': func.get('parameters', {}),
-            'toolType': 'FunctionTool'
+            'description': func.get('description') or '',
+            'inputSchema': func.get('parameters') or {'type': 'object', 'properties': {}},
         })
     return dynamic
 
@@ -257,6 +303,22 @@ def _system_messages_from_body(body: dict) -> str:
         if msg.get('role') == 'system':
             system.append(msg.get('content', ''))
     return '\n\n'.join(system)
+
+
+def _tool_call_from_request(params: dict) -> dict:
+    """`item/tool/call` request params -> the legacy toolCall item shape."""
+    return {
+        'type': 'toolCall',
+        'toolCallType': 'function',
+        'callId': params.get('callId', ''),
+        'function': {'name': params.get('tool'), 'arguments': params.get('arguments', {})},
+    }
+
+
+def _arguments_json(arguments) -> str:
+    if isinstance(arguments, str):
+        return arguments
+    return json.dumps(arguments if arguments is not None else {})
 
 
 def _find_agent_message(items: List[dict]) -> Optional[dict]:

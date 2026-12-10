@@ -278,6 +278,37 @@ class PoolProxyTests(unittest.TestCase):
         self.assertNotIn("anthropic=0%", decision["pool_shares"])
 
 
+class ErrorDetailTests(unittest.TestCase):
+    def test_detail_is_scrubbed_and_names_the_failover(self):
+        class Boom(Exception):
+            status_code = 502
+
+            def __str__(self):
+                return "upstream said no; Authorization: Bearer abc.def.ghi sk-live-1234567890abcdef"
+        text = proxy.error_detail(Boom(), failover_to="opencode-go/kimi")
+        self.assertTrue(text.startswith("Boom (HTTP 502): upstream said no"))
+        self.assertNotIn("abc.def.ghi", text)
+        self.assertNotIn("sk-live", text)
+        self.assertTrue(text.endswith("-> failed over to opencode-go/kimi"))
+
+    def test_worker_detail_attribute_wins_over_the_text_free_message(self):
+        from routewise import claude_worker
+        exc = claude_worker.ClaudeWorkerError("claude worker failed (status 502)", 502,
+                                              detail="claude worker failed (status 502, exit 1); subtype=error_max_turns")
+        self.assertIn("error_max_turns", proxy.error_detail(exc))
+
+    def test_public_reads_hide_details_until_signed_in(self):
+        data = {"events": [{"status": "error", "error_detail": "stderr: /home/x"}]}
+        with patch.object(proxy.management, "authorized", return_value=False):
+            out = proxy.redact_details(object(), data, "events")
+        self.assertEqual(out["events"][0]["error_detail"], "")
+        self.assertFalse(out["details_visible"])
+        data = {"events": [{"status": "error", "error_detail": "stderr: /home/x"}]}
+        with patch.object(proxy.management, "authorized", return_value=True):
+            out = proxy.redact_details(object(), data, "events")
+        self.assertEqual(out["events"][0]["error_detail"], "stderr: /home/x")
+
+
 class OpenCodeTransportTests(unittest.TestCase):
     def test_both_opencode_transports_get_a_session_header(self):
         for provider in ("opencode-console", "opencode-go"):

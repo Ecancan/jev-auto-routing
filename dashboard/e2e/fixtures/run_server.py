@@ -97,6 +97,13 @@ def seed_ledger(ledger, paths):
                                      route, input_tokens, output_tokens, cost_usd, cost_basis,
                                      client_machine, client_os, client_harness, client_version, client_address)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
+    # One failed worker call (newest row) so the Activity error-details modal has data.
+    ledger.record("e2e-error", "inference", "claude-code", "claude-sonnet-5-5", "coding", "error", "jev", "jev_model",
+                  "subscription", None, "subscription",
+                  client={"machine": "studio-mac", "os": "macOS", "harness": "hermes", "version": "0.23.1"},
+                  error_class="quota", latency_ms=1834,
+                  error_detail="ClaudeWorkerError (HTTP 429): claude worker failed (status 429, exit 1); "
+                               "error: E2E fixture usage limit reached -> failed over to opencode-go/kimi-k3.1-pro")
 
 
 def seed_evolution_outcomes(evolution_store):

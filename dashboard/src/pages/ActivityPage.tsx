@@ -188,7 +188,7 @@ export function ActivityPage() {
           </>
         )}
       </Panel>
-      <ErrorDetailsDialog event={details} onClose={() => setDetails(null)} />
+      <ErrorDetailsDialog event={details} locked={data?.details_visible === false} onClose={() => setDetails(null)} />
     </>
   )
 }
@@ -209,7 +209,7 @@ function providerName(provider: string): string {
   return label && label.toLowerCase() !== provider ? `${label} (${provider})` : provider
 }
 
-function ErrorDetailsDialog({ event, onClose }: { event: RecentEvent | null; onClose: () => void }) {
+function ErrorDetailsDialog({ event, locked, onClose }: { event: RecentEvent | null; locked: boolean; onClose: () => void }) {
   const rows: [string, ReactNode][] = event
     ? [
         ['Time', formatTimestamp(event.ts)],
@@ -245,7 +245,10 @@ function ErrorDetailsDialog({ event, onClose }: { event: RecentEvent | null; onC
               </p>
               {cls && ERROR_CLASS_HINTS[cls] ? <p className="mt-1 text-[13px] text-subtle">{ERROR_CLASS_HINTS[cls]}</p> : null}
               <pre className="mt-2 max-h-64 overflow-auto font-mono text-[12px] leading-relaxed break-words whitespace-pre-wrap" data-testid="error-detail">
-                {event.error_detail || 'No error message was recorded for this event (it predates error details, or the failure carried no message).'}
+                {event.error_detail ||
+                  (locked
+                    ? 'Sign in to see the error message.'
+                    : 'No error message was recorded for this event (it predates error details, or the failure carried no message).')}
               </pre>
             </div>
             <dl className="grid grid-cols-[120px_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[13px]">

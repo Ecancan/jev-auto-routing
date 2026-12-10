@@ -1,4 +1,5 @@
 """Local authenticated management; never returns credential material."""
+from contextlib import closing
 import copy
 import hmac
 import json
@@ -363,7 +364,7 @@ def evolution_report(query):
     provider/model/workload; see evolution/metrics.py. Returns ONLY aggregate
     rows -- no transcript, prompt, session text or per-message payload ever
     appears here. ``days`` sizes both equal-length comparison windows
-    (default 7, i.e. last 7 complete days vs. the prior 7); ``min_sample``
+    (default 7, i.e. the last 7 days vs. the 7 before); ``min_sample``
     (default evolution.metrics.DEFAULT_MIN_SAMPLE) is echoed per row and
     suppresses delta_pp when either window's sample is below it."""
     def _int_param(name, default):
@@ -378,11 +379,12 @@ def evolution_report(query):
     days = _int_param('days', 7)
     min_sample = _int_param('min_sample', evolution_metrics_mod.DEFAULT_MIN_SAMPLE)
     day_seconds = 86400
-    window_end = (int(time.time()) // day_seconds) * day_seconds  # last complete UTC day boundary
+    window_end = int(time.time())  # rolling: today's answers count too
     window_start = window_end - days * day_seconds
     prior_window_end = window_start
     prior_window_start = prior_window_end - days * day_seconds
-    rows = evolution_store.fetch_outcomes_in_window(prior_window_start)
+    with closing(evolution_store.connect()) as db:
+        rows = evolution_store.fetch_first_pass_rows(db, prior_window_start)
     return {
         'rows': evolution_metrics_mod.compute_aggregate(
             rows, window_start=window_start, window_end=window_end,

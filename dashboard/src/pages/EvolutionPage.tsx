@@ -22,7 +22,7 @@ export function EvolutionPage() {
     <>
       <PageHeader
         title="Model evolution"
-        description="First-pass acceptance per model and workload, last 7 complete days against the 7 before. Feedback is selective, so this is not a universal quality score"
+        description="First-pass acceptance per model and workload, last 7 days against the 7 before. Feedback is selective, so this is not a universal quality score"
       />
       <Panel bodyClassName="p-0">
         {evolution.loading ? (

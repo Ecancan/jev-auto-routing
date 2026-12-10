@@ -66,6 +66,23 @@ class EvolutionApiTests(unittest.TestCase):
         self.assertEqual(self.request('/api/evolution', auth=False, headers={'Host': 'evil.example'})[0], 403)
         self.assertEqual(self.request('/api/evolution')[0], 200)
 
+    def test_live_turn_outcomes_reach_the_report(self):
+        """Regression: live labels land in turn_outcomes; the report must read them, including today."""
+        now = int(time.time())
+        with store.connect() as db:
+            for i, label in enumerate(['accepted', 'weak_accept', 'weak_accept', 'rejected', 'continued']):
+                store.upsert_turn_outcome(db, turn_id=f'live-{i}', session='s', ts=now - 60,
+                                          provider='openrouter', model='m1', workload='coding',
+                                          label=label, source='implicit', reason_code='t')
+        code, data, _ = self.request('/api/evolution?days=7&min_sample=2')
+        self.assertEqual(code, 200)
+        rows = json.loads(data)['rows']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['accepted'], 3)
+        self.assertEqual(rows[0]['rejected_rework'], 1)
+        self.assertEqual(rows[0]['unknown'], 1)
+        self.assertAlmostEqual(rows[0]['first_pass_rate'], 0.75)
+
     def test_response_shape_matches_plan_exactly(self):
         now = int(time.time())
         day = 86400

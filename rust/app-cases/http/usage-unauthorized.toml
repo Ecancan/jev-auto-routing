@@ -1,0 +1,12 @@
+[request]
+method = "GET"
+path = "/api/usage?by=model"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json"
+x-content-type-options = "nosniff"

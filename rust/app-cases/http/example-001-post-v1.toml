@@ -1,0 +1,17 @@
+[request]
+method = "POST"
+path = "/v1/chat/completions"
+body = '{"model":"auto","messages":[{"role":"user","content":"Say OK"}]}'
+
+[request.headers]
+Authorization = "Bearer $TOKEN"
+Content-Type = "application/json"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json"
+x-content-type-options = "nosniff"

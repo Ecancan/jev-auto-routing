@@ -1,0 +1,727 @@
+//! Local authenticated management API; never returns credential material.
+
+use crate::evolution::{live, metrics, store};
+use crate::http::{Failure, Request};
+use crate::server::{App, Req, Sink};
+use crate::{
+    catalog, dashboard_users as users, device_login, go, matrix, paths, proc, util, validate,
+};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::sync::OnceLock;
+
+pub const SESSION_SECONDS: i64 = 12 * 3600;
+pub const PUBLIC_READS: [&str; 2] = ["/api/stats", "/api/activity"];
+pub const UNAUTHENTICATED_POSTS: [&str; 2] = ["/api/session", "/api/logout"];
+const EDITABLE: [&str; 16] = [
+    "routes",
+    "model_selection",
+    "decision_model",
+    "premium_enabled",
+    "minimum_openrouter_balance_usd",
+    "min_confidence",
+    "allow_delegation",
+    "decision_backends",
+    "allowed_hosts",
+    "fallback_free_only",
+    "routing_mode",
+    "pool",
+    "claude_worker",
+    "anthropic_direct",
+    "matrix_refresh",
+    "evolution",
+];
+
+pub fn stored_key() -> String {
+    util::read_json(&paths::credentials_store())
+        .and_then(|v| util::get_str(&v, "openrouter").map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Parse a Host header like `urlsplit('scheme://' + host)`: (lowercased hostname, port).
+/// `Err` when the port is not a valid number (Python raises ValueError).
+fn split_host(host: &str) -> Result<(Option<String>, Option<u16>), ()> {
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((inner, after)) = rest.split_once(']') else {
+            return Err(());
+        };
+        let port = after.strip_prefix(':');
+        if !after.is_empty() && port.is_none() {
+            return Ok((Some(inner.to_lowercase()), None));
+        }
+        (inner.to_string(), port)
+    } else {
+        match host.rsplit_once(':') {
+            Some((n, p)) => (n.to_string(), Some(p)),
+            None => (host.to_string(), None),
+        }
+    };
+    let port = match port {
+        None | Some("") => None,
+        Some(p) => {
+            let n: u32 = p.parse().map_err(|_| ())?;
+            if n > 65535 {
+                return Err(());
+            }
+            Some(n as u16)
+        }
+    };
+    let name = name.to_lowercase();
+    Ok(((!name.is_empty()).then_some(name), port))
+}
+
+/// True only for 127.0.0.1/localhost/::1 on the router's own port.
+pub fn strict_loopback(app: &App, req: &Req) -> bool {
+    let host = req.header("Host");
+    let Ok((name, port)) = split_host(host) else {
+        return false;
+    };
+    if !matches!(
+        name.as_deref(),
+        Some("127.0.0.1") | Some("localhost") | Some("::1")
+    ) || port != Some(app.port)
+    {
+        return false;
+    }
+    let origin = req.header("Origin");
+    origin.is_empty() || origin == format!("http://{}", host)
+}
+
+/// Exact-match an allow-listed DNS name served over HTTPS:443 (Tailscale Serve).
+pub fn allowed_host_request(app: &App, req: &Req) -> bool {
+    let host = req.header("Host");
+    let Ok((Some(name), port)) = split_host(host) else {
+        return false;
+    };
+    let cfg = app.cfg();
+    let allowed = util::get(&cfg, "allowed_hosts")
+        .as_array()
+        .map(|a| a.iter().any(|h| h.as_str() == Some(name.as_str())))
+        .unwrap_or(false);
+    if !allowed || !matches!(port, None | Some(443)) {
+        return false;
+    }
+    let origin = req.header("Origin");
+    origin.is_empty() || origin == format!("https://{}", host)
+}
+
+pub fn local_request(app: &App, req: &Req) -> bool {
+    strict_loopback(app, req) || allowed_host_request(app, req)
+}
+
+fn session_cookie(req: &Req) -> Option<String> {
+    req.header("Cookie").split(';').find_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        (k.trim() == "rw_session").then(|| v.trim().trim_matches('"').to_string())
+    })
+}
+
+/// E-mail of the signed-in dashboard account, or None.
+pub fn session_user(app: &App, req: &Req) -> Option<String> {
+    let value = session_cookie(req).filter(|v| !v.is_empty())?;
+    let mut sessions = app.sessions.lock().ok()?;
+    match sessions.get(&value) {
+        Some((email, exp)) if *exp > util::now() => Some(email.clone()),
+        _ => {
+            sessions.remove(&value);
+            None
+        }
+    }
+}
+
+pub fn bearer(app: &App, req: &Req) -> bool {
+    !app.local_token.is_empty()
+        && util::ct_eq(
+            req.header("Authorization").as_bytes(),
+            format!("Bearer {}", app.local_token).as_bytes(),
+        )
+}
+
+pub fn authorized(app: &App, req: &Req) -> bool {
+    bearer(app, req) || session_user(app, req).is_some()
+}
+
+fn drop_sessions(app: &App, email: &str, keep: Option<&str>) {
+    if let Ok(mut s) = app.sessions.lock() {
+        s.retain(|v, (e, _)| e != email || Some(v.as_str()) == keep);
+    }
+}
+
+fn run(args: &[&str]) -> Option<proc::Output> {
+    let exe = util::which(args[0])?;
+    proc::quick(&exe, &args[1..], 15.0)
+}
+
+fn re(p: &str) -> Regex {
+    Regex::new(p).expect("regex")
+}
+
+fn codex_signed_in() -> bool {
+    if let Some(r) = run(&["codex", "login", "status"]) {
+        let text = format!("{}{}", r.stdout, r.stderr);
+        if r.success()
+            && re(r"(?i)logged in").is_match(&text)
+            && !re(r"(?i)not logged in").is_match(&text)
+        {
+            return true;
+        }
+    }
+    run(&["hermes", "auth", "status", "openai-codex"])
+        .map(|h| h.success() && re(r"(?im)^\s*openai-codex:? logged in\s*$").is_match(&h.stdout))
+        .unwrap_or(false)
+}
+
+fn claude_has_auth_command() -> bool {
+    run(&["claude", "--help"])
+        .map(|h| h.success() && re(r"(?m)^\s+auth(?:\s|$)").is_match(&h.stdout))
+        .unwrap_or(false)
+}
+
+fn claude_signed_in() -> Option<bool> {
+    if !claude_has_auth_command() {
+        return None;
+    }
+    let r = run(&["claude", "auth", "status"])?;
+    let v: Value = serde_json::from_str(&r.stdout).ok()?;
+    Some(v.get("loggedIn") == Some(&Value::Bool(true)))
+}
+
+/// Per-provider sign-in state. CLI text, account identifiers and tokens never leave here.
+pub fn status(app: &App) -> Value {
+    let key = app.key();
+    let verified_at = if key.is_empty() {
+        0.0
+    } else {
+        app.verified_keys
+            .lock()
+            .ok()
+            .and_then(|v| v.get(&util::sha256_hex(key.as_bytes())).copied())
+            .unwrap_or(0.0)
+    };
+    let verified = util::now() - verified_at < 300.0;
+    let codex = codex_signed_in();
+    let go_labels: Vec<String> = go::go_credentials().into_iter().map(|(l, _)| l).collect();
+    let claude = claude_signed_in();
+    let or_state = if verified {
+        "key_verified"
+    } else if !key.is_empty() {
+        "configured"
+    } else {
+        "missing"
+    };
+    json!({
+        "openrouter": {"label": "OpenRouter", "access_mode": "api", "state": or_state,
+                       "signed_in": !key.is_empty(), "verified": verified,
+                       "verified_at": if verified_at != 0.0 { util::f64v(verified_at) } else { Value::Null },
+                       "note": "API key for Jev decisions, budget and free models. Presence is not connectivity; use Verify"},
+        "openai-codex": {"label": "ChatGPT / Codex", "access_mode": "subscription",
+                         "state": if codex { "signed_in" } else { "signed_out" }, "signed_in": codex,
+                         "device_login": device_login::available("openai-codex"),
+                         "note": "Codex CLI sign-in on the router host. Starting a new sign-in replaces the current one"},
+        "opencode-go": {"label": "OpenCode Go", "access_mode": "subscription",
+                        "state": if go_labels.is_empty() { "signed_out" } else { "signed_in" },
+                        "signed_in": !go_labels.is_empty(), "credentials": go_labels,
+                        "device_login": device_login::available("opencode-go"),
+                        "note": "Go API key or OpenCode Console sign-in, tried in that order"},
+        "claude-code": {"label": "Claude Code", "access_mode": "subscription",
+                        "state": match claude { Some(true) => "signed_in", Some(false) => "signed_out", None => "cli_missing" },
+                        "signed_in": claude == Some(true), "device_login": false,
+                        "note": "Used by the Claude Code worker; sign in on the host with the Claude CLI"},
+    })
+}
+
+pub fn machine_label() -> Option<String> {
+    util::read_json(&paths::dashboard_host())
+        .and_then(|v| util::get_str(&v, "machine").map(str::to_string))
+}
+
+pub fn system_info(app: &App) -> Value {
+    let root = paths::repo_root();
+    let revision = run(&[
+        "git",
+        "-C",
+        &root.to_string_lossy(),
+        "rev-parse",
+        "--short",
+        "HEAD",
+    ])
+    .filter(|r| r.success())
+    .map(|r| r.stdout.trim().to_string());
+    json!({
+        "machine": machine_label().unwrap_or_default(),
+        "hostname": util::hostname(),
+        "revision": revision,
+        "config_path": app.config_path.to_string_lossy(),
+        "token_fingerprint": if app.local_token.is_empty() { Value::Null } else {
+            json!(util::sha256_hex(app.local_token.as_bytes())[..12].to_string()) },
+        "matrix": matrix::matrix_status(&app.cfg()),
+        "session_hours": SESSION_SECONDS / 3600,
+        "implementation": "rust",
+    })
+}
+
+fn evolution_report(req: &Req) -> Result<Value, Failure> {
+    let int_param = |name: &str, default: i64| {
+        req.q1(name)
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|v| v.max(1))
+            .unwrap_or(default)
+    };
+    let days = int_param("days", 7);
+    let min_sample = int_param("min_sample", metrics::DEFAULT_MIN_SAMPLE);
+    let end = util::now_i();
+    let start = end - days * 86400;
+    let prior_start = start - days * 86400;
+    let db = store::connect().map_err(db_failure)?;
+    let rows = store::fetch_first_pass_rows(&db, prior_start).map_err(db_failure)?;
+    Ok(
+        json!({"rows": metrics::compute_aggregate(&rows, start, end, prior_start, start, min_sample)}),
+    )
+}
+
+pub fn db_failure(e: rusqlite::Error) -> Failure {
+    Failure::new("OperationalError", crate::http::Kind::Other, e.to_string())
+}
+
+fn device_provider(path: &str) -> Option<&str> {
+    path.strip_prefix("/api/integrations/")?
+        .strip_suffix("/device-login")
+}
+
+/// Management GETs. Returns true when the request was answered here.
+pub fn get(app: &App, req: &Req, sink: &Sink) -> bool {
+    if !local_request(app, req) {
+        sink.error(403, "loopback host required");
+        return true;
+    }
+    let path = req.route();
+    if PUBLIC_READS.contains(&path) {
+        return false;
+    }
+    if !authorized(app, req) {
+        sink.error(401, "Sign in to continue");
+        return true;
+    }
+    let answered = (|| -> Result<bool, Failure> {
+        match path {
+            "/api/me" => match session_user(app, req) {
+                Some(user) => {
+                    sink.send_json(200, &users::public_view(&user).unwrap_or_else(|| json!({})))
+                }
+                None => sink.error(401, "Sign in to continue"),
+            },
+            "/api/users" => sink.send_json(200, &json!({"users": users::list_users()})),
+            "/api/system" => sink.send_json(200, &system_info(app)),
+            "/api/integrations/status" => sink.send_json(200, &status(app)),
+            "/api/evolution" => sink.send_json(200, &evolution_report(req)?),
+            "/api/evolution/live" => {
+                let hours = req
+                    .q1("hours")
+                    .and_then(|h| h.trim().parse().ok())
+                    .unwrap_or(168);
+                sink.send_json(200, &live::summary(hours).map_err(db_failure)?);
+            }
+            p => match device_provider(p) {
+                Some(provider) => sink.send_json(200, &device_login::status(provider)),
+                None => return Ok(false),
+            },
+        }
+        Ok(true)
+    })();
+    match answered {
+        Ok(b) => b,
+        Err(e) => {
+            crate::warn!("routewise.management", "request failed: {}", e.type_name);
+            sink.error(502, "Backend unavailable; see provider status");
+            true
+        }
+    }
+}
+
+fn hostname_of_https(host: &str) -> String {
+    split_host(host)
+        .ok()
+        .and_then(|(n, _)| n)
+        .unwrap_or_default()
+}
+
+/// Management POSTs. `Ok(true)` when answered; `Err(ValueError)` becomes a 400.
+pub fn post(app: &App, req: &Req, body: &Value, sink: &Sink) -> Result<bool, Failure> {
+    let path = req.path.as_str();
+    match path {
+        "/api/session" => {
+            let email = users::normalize_email(util::get(body, "email"));
+            if app.throttle.blocked(&email) {
+                sink.error(429, "Too many failed attempts. Try again in a few minutes");
+                return Ok(true);
+            }
+            let Some(user) = users::authenticate(&json!(email), util::get(body, "password")) else {
+                app.throttle.fail(&email);
+                sink.error(401, "E-mail or password is incorrect");
+                return Ok(true);
+            };
+            app.throttle.succeed(&email);
+            let token = util::token_urlsafe(32);
+            if let Ok(mut s) = app.sessions.lock() {
+                let now = util::now();
+                s.retain(|_, (_, exp)| *exp >= now);
+                s.insert(token.clone(), (user.clone(), now + SESSION_SECONDS as f64));
+            }
+            let payload = serde_json::to_vec(&users::public_view(&user).unwrap_or(Value::Null))
+                .unwrap_or_default();
+            let secure = if strict_loopback(app, req) {
+                ""
+            } else {
+                "; Secure"
+            };
+            sink.send(
+                200,
+                vec![
+                    (
+                        "Set-Cookie".into(),
+                        format!(
+                            "rw_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+                            token, SESSION_SECONDS, secure
+                        ),
+                    ),
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Cache-Control".into(), "no-store".into()),
+                ],
+                payload,
+            );
+        }
+        "/api/logout" => {
+            if let Some(v) = session_cookie(req) {
+                if let Ok(mut s) = app.sessions.lock() {
+                    s.remove(&v);
+                }
+            }
+            sink.send_json(200, &json!({"status": "signed_out"}));
+        }
+        "/api/feedback" => {
+            let verdict = match util::get(body, "verdict") {
+                Value::String(s) => s.trim().to_lowercase(),
+                _ => String::new(),
+            };
+            if live::feedback_label(&verdict).is_none() {
+                sink.error(400, "verdict must be 'good' or 'bad'");
+                return Ok(true);
+            }
+            let field = |k: &str| match util::get(body, k) {
+                Value::String(s) => util::take_chars(s, 200),
+                v if !util::truthy(v) => String::new(),
+                v => util::take_chars(&v.to_string(), 200),
+            };
+            match live::record_feedback(&verdict, &field("session"), &field("turn_id"))
+                .map_err(db_failure)?
+            {
+                None => sink.error(404, "no delivered answer to attach feedback to"),
+                Some(result) => sink.send_json(
+                    200,
+                    &util::merged(
+                        &json!({"status": "recorded"}),
+                        result
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(k, v)| (Box::leak(k.into_boxed_str()) as &str, v))
+                            .collect(),
+                    ),
+                ),
+            }
+        }
+        "/api/account/password" => {
+            let Some(user) = session_user(app, req) else {
+                sink.error(401, "Sign in to change your password");
+                return Ok(true);
+            };
+            match users::change_password(
+                &user,
+                util::get(body, "current_password"),
+                util::get(body, "new_password"),
+            ) {
+                Ok(()) => {}
+                Err(users::UserError::Permission(m)) => {
+                    sink.error(403, &m);
+                    return Ok(true);
+                }
+                Err(e) => return Err(e.into()),
+            }
+            drop_sessions(app, &user, session_cookie(req).as_deref());
+            sink.send_json(
+                200,
+                &json!({"status": "password_changed", "user": users::public_view(&user)}),
+            );
+        }
+        "/api/users" => {
+            let Some(acting) = session_user(app, req) else {
+                sink.error(403, "Accounts can only be managed from a signed-in session");
+                return Ok(true);
+            };
+            let user = match util::get_str(body, "action") {
+                Some("add") => {
+                    users::add_user(util::get(body, "email"), util::get(body, "password"))?
+                }
+                Some("reset_password") => {
+                    let u = users::reset_password(
+                        util::get(body, "email"),
+                        util::get(body, "password"),
+                    )?;
+                    if let Some(email) = u.as_ref().and_then(|u| util::get_str(u, "email")) {
+                        drop_sessions(app, email, None);
+                    }
+                    u
+                }
+                Some("remove") => {
+                    users::remove_user(util::get(body, "email"), &acting)?;
+                    drop_sessions(app, &users::normalize_email(util::get(body, "email")), None);
+                    None
+                }
+                _ => {
+                    return Err(Failure::value(
+                        "action must be add, reset_password or remove",
+                    ))
+                }
+            };
+            sink.send_json(
+                200,
+                &json!({"status": "ok", "user": user, "users": users::list_users()}),
+            );
+        }
+        "/api/system" => {
+            if body
+                .as_object()
+                .map(|o| o.keys().any(|k| k != "machine"))
+                .unwrap_or(false)
+            {
+                return Err(Failure::value("only the machine label can be changed here"));
+            }
+            let machine = match util::get(body, "machine") {
+                Value::String(s) => s.trim().to_string(),
+                Value::Null => String::new(),
+                v => v.to_string().trim().to_string(),
+            };
+            static M: OnceLock<Regex> = OnceLock::new();
+            if !M
+                .get_or_init(|| re(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$"))
+                .is_match(&machine)
+            {
+                return Err(Failure::value(
+                    "Machine label: letters, numbers, space, dot, dash or underscore, up to 64",
+                ));
+            }
+            util::atomic_json(&paths::dashboard_host(), &json!({"machine": machine}))
+                .map_err(|e| Failure::new("OSError", crate::http::Kind::Other, e.to_string()))?;
+            sink.send_json(200, &system_info(app));
+        }
+        "/api/matrix/refresh" => {
+            let started = matrix::force_refresh(&app.key());
+            let mut out = json!({"started": started});
+            if let (Some(o), Some(s)) = (
+                out.as_object_mut(),
+                matrix::matrix_status(&app.cfg()).as_object(),
+            ) {
+                o.extend(s.clone());
+            }
+            sink.send_json(200, &out);
+        }
+        "/api/config" => {
+            let Some(obj) = body.as_object() else {
+                return Err(Failure::value("unknown editable field"));
+            };
+            if obj.keys().any(|k| !EDITABLE.contains(&k.as_str())) {
+                return Err(Failure::value("unknown editable field"));
+            }
+            if obj.contains_key("allowed_hosts") && !strict_loopback(app, req) {
+                let current = hostname_of_https(req.header("Host"));
+                if session_user(app, req).is_none() {
+                    sink.error(
+                        403,
+                        "allowed_hosts can only be changed by a signed-in account or from loopback",
+                    );
+                    return Ok(true);
+                }
+                if let Some(list) = obj["allowed_hosts"].as_array() {
+                    if !list.iter().any(|h| h.as_str() == Some(current.as_str())) {
+                        sink.error(
+                            400,
+                            &format!(
+                                "Keep {} in the list; removing it would lock this session out",
+                                current
+                            ),
+                        );
+                        return Ok(true);
+                    }
+                }
+            }
+            let _g = app.lock.lock();
+            let mut cfg = app.cfg();
+            for (key, value) in obj {
+                if key == "routes" && value.is_object() {
+                    let old = util::get(&cfg, "routes").clone();
+                    let mut routes = Map::new();
+                    for (name, route) in value.as_object().into_iter().flatten() {
+                        let merged = if route.is_object() {
+                            let mut base = util::get(&old, name)
+                                .as_object()
+                                .cloned()
+                                .unwrap_or_default();
+                            base.extend(route.as_object().cloned().unwrap_or_default());
+                            Value::Object(base)
+                        } else {
+                            route.clone()
+                        };
+                        routes.insert(name.clone(), merged);
+                    }
+                    cfg["routes"] = Value::Object(routes);
+                } else {
+                    cfg[key.as_str()] = value.clone();
+                }
+            }
+            validate::validate(&cfg).map_err(Failure::value)?;
+            util::atomic_json(&app.config_path, &cfg)
+                .map_err(|e| Failure::new("OSError", crate::http::Kind::Other, e.to_string()))?;
+            if let Ok(mut c) = app.cfg.write() {
+                *c = cfg.clone();
+            }
+            clear_cache(app);
+            sink.send_json(200, &json!({"status": "updated", "config": cfg}));
+        }
+        "/api/integrations/openrouter" => {
+            if util::get(body, "remove") == &Value::Bool(true) {
+                let _g = app.lock.lock();
+                util::atomic_json(&paths::credentials_store(), &json!({})).map_err(|e| {
+                    Failure::new("OSError", crate::http::Kind::Other, e.to_string())
+                })?;
+                if let Ok(mut k) = app.key.write() {
+                    k.clear();
+                }
+                clear_cache(app);
+                sink.send_json(200, &json!({"status": "removed", "note": "Runtime key disabled; external environment unchanged."}));
+                return Ok(true);
+            }
+            static K: OnceLock<Regex> = OnceLock::new();
+            let key = util::get_str(body, "api_key").filter(|k| {
+                K.get_or_init(|| re(r"^sk-or-[A-Za-z0-9_-]{16,240}$"))
+                    .is_match(k)
+            });
+            let Some(key) = key else {
+                return Err(Failure::value("invalid OpenRouter key format"));
+            };
+            verify_key(app, key)?;
+            let _g = app.lock.lock();
+            util::atomic_json(&paths::credentials_store(), &json!({"openrouter": key}))
+                .map_err(|e| Failure::new("OSError", crate::http::Kind::Other, e.to_string()))?;
+            if let Ok(mut k) = app.key.write() {
+                *k = key.to_string();
+            }
+            clear_cache(app);
+            sink.send_json(200, &json!({"status": "saved", "verified": true}));
+        }
+        "/api/integrations/openrouter/verify" => {
+            verify_key(app, &app.key())?;
+            sink.send_json(200, &json!({"verified": true}));
+        }
+        "/api/integrations/openai-codex/connect"
+        | "/api/integrations/claude-subscription/connect" => {
+            let args: Vec<&str> = if path.contains("openai-codex") {
+                vec!["hermes", "auth", "add", "openai-codex"]
+            } else {
+                vec!["claude", "auth", "login"]
+            };
+            let Some(exe) = util::which(args[0]) else {
+                return Err(Failure::value("Required native CLI is not installed"));
+            };
+            if args[0] == "claude" && !claude_has_auth_command() {
+                return Err(Failure::value("Native Claude CLI is incompatible or too old for auth login; update Claude Code first"));
+            }
+            // The Python service opened Terminal.app through osascript (macOS only).
+            let command = std::iter::once(exe.as_str())
+                .chain(args[1..].iter().copied())
+                .map(shell_quote)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let script = format!(
+                "tell application \"Terminal\" to do script {}",
+                util::py_dumps(&json!(command), true, false)
+            );
+            let ok = util::which("osascript")
+                .and_then(|o| proc::quick(&o, &["-e", &script], 10.0))
+                .map(|o| o.success())
+                .unwrap_or(false);
+            if !ok {
+                return Err(Failure::runtime("could not open a login terminal"));
+            }
+            sink.send_json(200, &json!({"status": "login_terminal_opened", "note": "Complete native login, then refresh status."}));
+        }
+        p => match device_provider(p) {
+            Some(provider) => {
+                let result = if util::get(body, "cancel") == &Value::Bool(true) {
+                    device_login::cancel(provider)
+                } else {
+                    device_login::start(provider).map_err(Failure::value)?
+                };
+                sink.send_json(200, &result);
+            }
+            None => return Ok(false),
+        },
+    }
+    Ok(true)
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./-_".contains(&b))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\"'\"'"))
+    }
+}
+
+pub fn clear_cache(app: &App) {
+    if let Ok(mut s) = app.states.lock() {
+        s.clear();
+    }
+    catalog::clear_cache();
+}
+
+pub fn verify_key(app: &App, key: &str) -> Result<(), Failure> {
+    if key.is_empty() {
+        return Err(Failure::value("No OpenRouter key configured"));
+    }
+    let payload = Request::new("https://openrouter.ai/api/v1/key", 10.0)
+        .bearer(key)
+        .get_json()?;
+    if !util::get(&payload, "data").is_object() {
+        return Err(Failure::value("Invalid provider verification response"));
+    }
+    if let Ok(mut v) = app.verified_keys.lock() {
+        v.insert(util::sha256_hex(key.as_bytes()), util::now());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_parsing() {
+        assert_eq!(
+            split_host("127.0.0.1:8766"),
+            Ok((Some("127.0.0.1".into()), Some(8766)))
+        );
+        assert_eq!(
+            split_host("[::1]:8766"),
+            Ok((Some("::1".into()), Some(8766)))
+        );
+        assert_eq!(
+            split_host("Agent.ts.net"),
+            Ok((Some("agent.ts.net".into()), None))
+        );
+        assert!(split_host("localhost:abc").is_err());
+    }
+}

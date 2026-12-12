@@ -1,0 +1,15 @@
+[request]
+method = "GET"
+path = "/api/usage?hours=24&by=model"
+
+[request.headers]
+Authorization = "Bearer parity-fixture-only"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json"
+x-content-type-options = "nosniff"

@@ -1,0 +1,17 @@
+[request]
+method = "POST"
+path = "/v1/chat/completions"
+body = "{"
+
+[request.headers]
+Authorization = "Bearer parity-fixture-only"
+Content-Type = "application/json"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+cache-control = "no-store"
+content-type = "application/json"
+x-content-type-options = "nosniff"

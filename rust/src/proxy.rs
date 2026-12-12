@@ -1,0 +1,1797 @@
+//! Loopback-only OpenAI Chat Completions provider for Hermes and OpenCode.
+//!
+//! The visible model stays `auto`; Jev selects an upstream per user turn.
+
+use crate::evolution::live;
+use crate::http::{Failure, Kind, Request};
+use crate::server::{App, Req, Sink};
+use crate::{
+    auth_health, catalog, claude_usage, claude_worker, clients, codex, go, info, ledger,
+    management, matrix, paths, pool, router, util, warn,
+};
+use axum::http::HeaderMap;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::io::BufRead;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+const LOG: &str = "routewise.proxy";
+/// Statuses that mean "this credential is exhausted/broken right now".
+const QUOTA_STATUS_CODES: [u16; 4] = [401, 402, 403, 429];
+const OPENCODE_PROVIDERS: [&str; 2] = ["opencode-console", "opencode-go"];
+pub const CLAUDE_POOL_PROVIDER: &str = "anthropic";
+const HEARTBEAT_SECONDS: u64 = 15;
+const POOL_INSTRUCTIONS: &str = "Choose one model from this pre-ranked shortlist for this exact task. Balance (1) solving it reliably and (2) preserving flat-rate subscription quota: when quality is comparable prefer the cheaper model and the subscription with the lower recent share. The first option is the router's recommendation; choose another only for a clear task-specific reason. Do not invent benchmarks.";
+
+/// Per-request context (the Python handler's sid / turn id / client / eval ctx).
+pub struct Turn {
+    pub sid: String,
+    pub turn_id: String,
+    pub client: Value,
+    pub eval_ctx: Option<live::Ctx>,
+}
+
+// ------------------------------------------------------------------ errors and telemetry
+
+/// Coarse reliability bucket for a failed upstream call (never message text).
+pub fn error_class(f: &Failure) -> &'static str {
+    let name = f.type_name.to_lowercase();
+    let code = f.status;
+    if matches!(code, Some(402) | Some(429)) || name.contains("ratelimit") || name.contains("quota")
+    {
+        return "quota";
+    }
+    if matches!(code, Some(401) | Some(403)) || name.contains("auth") || name.contains("permission")
+    {
+        return "auth";
+    }
+    if f.kind == Kind::Timeout || name.contains("timeout") {
+        return "timeout";
+    }
+    if let Some(c) = code {
+        return if c >= 500 {
+            "upstream_5xx"
+        } else {
+            "upstream_http"
+        };
+    }
+    if f.kind == Kind::Connection || name.contains("connection") {
+        return "connection";
+    }
+    "internal"
+}
+
+fn secret_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]+|[A-Za-z0-9_\-]{40,})")
+            .expect("regex")
+    })
+}
+
+/// One-line, secret-scrubbed, bounded text for the local ledger/dashboard.
+pub fn scrub(text: &str, limit: usize) -> String {
+    util::take_chars(
+        &secret_re().replace_all(&util::squash_ws(text), "[redacted]"),
+        limit,
+    )
+}
+
+/// Human-readable failure detail for the Activity view (never prompt text).
+pub fn error_detail(f: &Failure, failover_to: Option<&str>) -> String {
+    let mut text = f.type_name.clone();
+    if let Some(c) = f.status {
+        text += &format!(" (HTTP {})", c);
+    }
+    let mut message = f
+        .detail
+        .clone()
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| f.message.clone());
+    if let Some(up) = &f.upstream_message {
+        message = format!("{}; upstream: {}", message, up);
+    }
+    if !message.is_empty() && message != "None" {
+        text += &format!(": {}", message);
+    }
+    if let Some(t) = failover_to {
+        text += &format!(" -> failed over to {}", t);
+    }
+    scrub(&text, 1000)
+}
+
+/// Failure messages are operator diagnostics, shown to signed-in users only.
+fn redact_details(app: &App, req: &Req, mut data: Value, key: &str) -> Value {
+    let visible = management::authorized(app, req);
+    if let Some(o) = data.as_object_mut() {
+        o.insert("details_visible".into(), json!(visible));
+        if !visible {
+            if let Some(events) = o.get_mut(key).and_then(Value::as_array_mut) {
+                for e in events {
+                    if util::truthy(util::get(e, "error_detail")) {
+                        e["error_detail"] = json!("");
+                    }
+                }
+            }
+        }
+    }
+    data
+}
+
+fn elapsed_ms(started: Instant) -> i64 {
+    started.elapsed().as_millis() as i64
+}
+
+fn live_observe(sid: &str, messages: &[Value], cfg: &Value) -> Option<live::Ctx> {
+    if !live::enabled(cfg) {
+        return None;
+    }
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|m| util::get_str(m, "role") == Some("user"))
+        .map(user_text)
+        .unwrap_or_default();
+    let last_is_user = messages
+        .last()
+        .map(|m| util::get_str(m, "role") == Some("user"))
+        .unwrap_or(false);
+    let signal = last_is_user && !last_user.trim().is_empty() && is_failure_signal(&last_user);
+    match live::observe_request(sid, messages, signal) {
+        Ok(ctx) => Some(ctx),
+        Err(e) => {
+            warn!(LOG, "live evaluation unavailable: {}", e);
+            None
+        }
+    }
+}
+
+fn live_delivered(turn: &Turn, provider: &str, model: &str, workload: &str, latency: i64) {
+    if let Some(ctx) = &turn.eval_ctx {
+        if let Err(e) =
+            live::turn_delivered(&turn.sid, ctx, provider, model, workload, Some(latency))
+        {
+            warn!(LOG, "live evaluation unavailable: {}", e);
+        }
+    }
+}
+
+fn cost_basis(usage: Option<&Value>) -> &'static str {
+    match usage {
+        Some(u) if u.is_object() && !util::get(u, "cost").is_null() => "reported",
+        _ => "unreported",
+    }
+}
+
+/// Telemetry must never prevent a model reply.
+fn record(ev: ledger::Event<'_>) {
+    if let Err(e) = ledger::record(&ev) {
+        warn!(LOG, "usage ledger unavailable: {}", e);
+    }
+}
+
+fn s<'a>(v: &'a Value, key: &str) -> &'a str {
+    util::str_or(v, key, "")
+}
+
+fn workload(decision: &Value) -> &str {
+    util::str_or(decision, "workload", "general")
+}
+
+/// Record one inference event for `decision`.
+#[allow(clippy::too_many_arguments)]
+fn record_inference(
+    turn: &Turn,
+    decision: &Value,
+    provider: &str,
+    model: &str,
+    status: &str,
+    usage: Option<&Value>,
+    basis: &str,
+    error: Option<(&str, String)>,
+    latency: i64,
+) {
+    let (class, detail) = error.unwrap_or(("", String::new()));
+    record(ledger::Event {
+        session: &turn.sid,
+        kind: "inference",
+        provider,
+        model,
+        workload: workload(decision),
+        status,
+        reason: s(decision, "reason"),
+        model_reason: s(decision, "model_reason"),
+        route: s(decision, "route"),
+        usage,
+        cost_basis: basis,
+        turn_id: &turn.turn_id,
+        client: Some(&turn.client),
+        error_class: class,
+        latency_ms: Some(latency),
+        error_detail: &detail,
+    });
+}
+
+// ------------------------------------------------------------------ request helpers
+
+pub fn openrouter_key() -> String {
+    if paths::credentials_store().exists() {
+        return management::stored_key(); // Empty store is an explicit runtime disconnect.
+    }
+    router::env_openrouter_key(&paths::hermes_env_file())
+}
+
+pub fn user_text(message: &Value) -> String {
+    match util::get(message, "content") {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Messages where the user reports that the current model/answer failed.
+pub const FAILURE_SIGNALS: &[&str] = &[
+    "yapamıyorsun",
+    "yapamadın",
+    "yapamıyor",
+    "olmadı",
+    "olmuyor",
+    "çalışmadı",
+    "çalışmıyor",
+    "işlemedi",
+    "işlemiyor",
+    "hata verdi",
+    "hata veriyor",
+    "bozuk",
+    "bozuldu",
+    "yapılmadı",
+    "hatalı",
+    "you can't",
+    "you cannot",
+    "cant",
+    "cannot",
+    "didn't work",
+    "didnt work",
+    "doesn't work",
+    "doesnt work",
+    "not working",
+    "stopped working",
+    "no longer working",
+    "still not working",
+    "this doesn't work",
+    "it doesn't work",
+    "it didn't work",
+    "does not work",
+    "failed",
+    "failure",
+    "broken",
+    "broke",
+    "not functioning",
+    "doesn't function",
+    "does not function",
+    "it's broken",
+    "its broken",
+];
+
+pub fn is_failure_signal(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    FAILURE_SIGNALS.iter().any(|s| lowered.contains(s))
+}
+
+pub fn session_key(body: &Value, headers: &HeaderMap) -> String {
+    let explicit = match clients::hget(headers, "X-Routewise-Session") {
+        "" => clients::hget(headers, "X-Jev-Session"),
+        v => v,
+    };
+    if !explicit.is_empty() {
+        return util::take_chars(explicit, 200);
+    }
+    let first = messages(body)
+        .iter()
+        .find(|m| util::get_str(m, "role") == Some("user"))
+        .map(user_text)
+        .unwrap_or_default();
+    util::sha256_hex(first.as_bytes())
+}
+
+fn messages(body: &Value) -> &[Value] {
+    util::get(body, "messages")
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn tools_required(body: &Value) -> bool {
+    util::truthy(util::get(body, "tools"))
+}
+
+fn key_error(name: &str) -> Failure {
+    Failure::new("KeyError", Kind::Other, format!("'{}'", name))
+}
+
+fn req_str<'a>(v: &'a Value, key: &str) -> Result<&'a str, Failure> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| key_error(key))
+}
+
+/// Discover eligible models, then ask Jev to choose a validated ID.
+pub fn select_upstream(
+    prompt: &str,
+    decision: &Value,
+    cfg: &Value,
+    key: &str,
+    tools: bool,
+    sink: router::UsageSink<'_>,
+) -> Result<(String, String), Failure> {
+    let route_name = req_str(decision, "route")?;
+    let provider = req_str(decision, "provider")?;
+    let mut route = cfg
+        .get("routes")
+        .and_then(|r| r.get(route_name))
+        .ok_or_else(|| key_error(route_name))?;
+    if route_name == "subscription" {
+        if let Some(list) = route.as_array() {
+            route = list
+                .iter()
+                .find(|c| util::get_str(c, "provider") == Some(provider))
+                .or_else(|| list.first())
+                .ok_or_else(|| {
+                    Failure::new("IndexError", Kind::Other, "list index out of range")
+                })?;
+        }
+    }
+    let fallback = req_str(route, "model")?;
+    let wl = workload(decision);
+    let mut choices: router::Choices = Vec::new();
+    match provider {
+        "openai-codex" => {
+            let models = catalog::codex_models(fallback);
+            let (scores, metric) = if key.is_empty() {
+                Default::default()
+            } else {
+                catalog::benchmark_scores(key, wl)
+            };
+            let by_key = catalog::index_scores_by_key(&scores);
+            for (name, info) in models {
+                let desc = match util::get(&info, "description") {
+                    v if util::truthy(v) => v
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string()),
+                    _ => "OAuth model".into(),
+                };
+                let score = match catalog::score_for_model(&by_key, &format!("openai/{}", name)) {
+                    Some(v) => format!("{}={}", metric, util::fmt_g(v)),
+                    None => "no comparable published score".into(),
+                };
+                choices.push((name, format!("{}; {}", util::take_chars(&desc, 140), score)));
+            }
+        }
+        "openrouter" => {
+            let policy = util::get(util::get(cfg, "model_selection"), route_name);
+            let policy = if policy.is_object() {
+                policy.clone()
+            } else {
+                json!({})
+            };
+            let (models, scores) = catalog::openrouter_models(key, wl, &policy, fallback, tools)?;
+            if models.is_empty() {
+                return Err(Failure::runtime(
+                    "No eligible OpenRouter models under cost/context/tool limits",
+                ));
+            }
+            let metric = catalog::benchmark(wl).1;
+            let by_key = catalog::index_scores_by_key(&scores);
+            for model in &models {
+                let (input, output) = catalog::price(model);
+                let score = match catalog::catalog_score(&by_key, model) {
+                    Some(v) => format!("{}={}", metric, util::fmt_g(v)),
+                    None => "no comparable published score".into(),
+                };
+                let ctx = match util::get(model, "context_length") {
+                    Value::Null => "None".to_string(),
+                    v => v.to_string(),
+                };
+                choices.push((
+                    s(model, "id").to_string(),
+                    format!(
+                        "{}; ${}/${} per million input/output tokens; context {} tokens",
+                        score,
+                        util::fmt_g(input),
+                        util::fmt_g(output),
+                        ctx
+                    ),
+                ));
+            }
+        }
+        // Other subscription credentials expose exactly the one model their plan grants.
+        _ => return Ok((fallback.to_string(), "fixed_subscription_model".into())),
+    }
+    Ok(router::select_candidate(
+        prompt,
+        &choices,
+        cfg,
+        key,
+        fallback,
+        sink,
+        router::SELECT_INSTRUCTIONS,
+    ))
+}
+
+// ------------------------------------------------------------------ subscription pool
+
+pub fn pool_mode(cfg: &Value) -> bool {
+    util::get_str(cfg, "routing_mode") == Some("subscription_pool")
+}
+
+/// Name the credential as `hermes auth list` / auth_health know it.
+pub fn pool_credential(cfg: &Value, provider: &str) -> String {
+    let pool_subs = util::get(util::get(cfg, "pool"), "subscriptions");
+    let route_subs = util::get(util::get(cfg, "routes"), "subscription");
+    let route_list: Vec<&Value> = match route_subs.as_array() {
+        Some(a) => a.iter().collect(),
+        None => vec![route_subs],
+    };
+    pool_subs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(route_list)
+        .find(|e| util::get_str(e, "provider") == Some(provider))
+        .map(|e| {
+            util::get_str(e, "credential")
+                .unwrap_or(provider)
+                .to_string()
+        })
+        .unwrap_or_else(|| provider.to_string())
+}
+
+pub fn claude_worker_ready(cfg: &Value) -> bool {
+    let wcfg = claude_worker::config(cfg);
+    util::truthy(util::get(&wcfg, "enabled")) && claude_worker::binary_path(&wcfg).is_some()
+}
+
+pub fn anthropic_direct(cfg: &Value) -> bool {
+    util::get(cfg, "anthropic_direct") == &Value::Bool(true)
+}
+
+/// May an `anthropic` pool row be chosen for this prompt?
+pub fn claude_pool_ok(cfg: &Value, decision: &Value, tools: bool) -> bool {
+    if anthropic_direct(cfg) {
+        return true;
+    }
+    if !claude_worker_ready(cfg) {
+        return false;
+    }
+    if !tools || util::truthy(util::get(&claude_worker::config(cfg), "pool_with_tools")) {
+        return true;
+    }
+    let probe = util::merged(
+        decision,
+        vec![
+            ("route", json!("subscription")),
+            ("provider", json!(CLAUDE_POOL_PROVIDER)),
+        ],
+    );
+    claude_worker::wants(cfg, &probe)
+}
+
+/// Map an `anthropic` candidate onto the Claude Code worker transport.
+pub fn via_worker(entry: Value, cfg: &Value) -> Value {
+    if anthropic_direct(cfg) {
+        return entry;
+    }
+    if util::get_str(&entry, "provider") == Some(CLAUDE_POOL_PROVIDER) {
+        return util::merged(&entry, vec![("provider", json!(claude_worker::PROVIDER))]);
+    }
+    entry
+}
+
+/// Ledger provider -> pool subscription it consumes.
+pub fn pool_provider(provider: &str) -> &str {
+    if provider == claude_worker::PROVIDER {
+        CLAUDE_POOL_PROVIDER
+    } else {
+        provider
+    }
+}
+
+pub fn matrix_path(cfg: &Value) -> PathBuf {
+    match util::get_str(util::get(cfg, "pool"), "matrix") {
+        Some(p) if !p.is_empty() && std::path::Path::new(p).is_absolute() => PathBuf::from(p),
+        _ => paths::matrix_json(),
+    }
+}
+
+type MatrixCache = Option<(PathBuf, SystemTime, Vec<Value>)>;
+
+fn matrix_rows(cfg: &Value) -> Result<Vec<Value>, Failure> {
+    static CACHE: Mutex<MatrixCache> = Mutex::new(None);
+    let path = matrix_path(cfg);
+    let mtime = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .map_err(|e| Failure::new("FileNotFoundError", Kind::Other, e.to_string()))?;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((p, t, rows)) = cache.as_ref() {
+        if *p == path && *t == mtime {
+            return Ok(rows.clone());
+        }
+    }
+    let rows = pool::load_matrix(&path)?;
+    *cache = Some((path, mtime, rows.clone()));
+    Ok(rows)
+}
+
+fn windows_of(v: Option<Value>) -> Option<Value> {
+    v.filter(util::truthy)
+}
+
+/// Real account limit windows for each pool subscription that can report them.
+pub fn real_limits(ttl: f64, providers: &[String]) -> Map<String, Value> {
+    static CACHE: Mutex<Option<(f64, Vec<String>, Map<String, Value>)>> = Mutex::new(None);
+    let providers: Vec<String> = if providers.is_empty() {
+        vec!["openai-codex".into()]
+    } else {
+        providers.to_vec()
+    };
+    let now = util::now();
+    if let Some((ts, key, data)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *key == providers && now - ts < ttl {
+            return data.clone();
+        }
+    }
+    let mut data = Map::new();
+    for provider in &providers {
+        let wins = match provider.as_str() {
+            "anthropic" => windows_of(claude_worker::last_limits()).or_else(|| {
+                let usage = claude_usage::fetch_oauth_usage()?;
+                let mut wins: Vec<Value> = util::get(&usage, "windows")
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|w| util::str_or(w, "scope", "account") == "account")
+                    .cloned()
+                    .collect();
+                let extra = util::get(&usage, "extra_usage");
+                if !util::get(extra, "used_percent").is_null() {
+                    wins.push(json!({"label": "Extra usage", "used_percent": extra["used_percent"], "reset_at": null}));
+                }
+                (!wins.is_empty()).then(|| Value::Array(wins))
+            }),
+            "opencode-console" | "opencode-go" => {
+                windows_of(go::fetch_usage_windows().map(|u| util::get(&u, "windows").clone()))
+            }
+            "claude-code" => windows_of(claude_worker::last_limits()),
+            "openai-codex" => windows_of(codex::fetch_rate_limits()),
+            // Hermes's in-process fetch_account_usage has no Rust counterpart.
+            _ => None,
+        };
+        if let Some(w) = wins {
+            data.insert(provider.clone(), w);
+        }
+    }
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, providers, data.clone()));
+    data
+}
+
+type PoolPick = (pool::Candidate, String, Vec<Value>, String);
+
+/// Rank the whole pool, let Jev choose from a diverse shortlist.
+fn pool_select(
+    prompt: &str,
+    decision: &Value,
+    cfg: &Value,
+    key: &str,
+    sink: router::UsageSink<'_>,
+    tools: bool,
+) -> Result<Option<PoolPick>, Failure> {
+    let rows = matrix_rows(cfg)?;
+    let now = util::now();
+    let st = pool::settings(cfg);
+    let usage: Vec<(f64, String, String, f64, f64)> = ledger::usage_rows(now - 86400.0)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(ts, p, m, i, o)| (ts, pool_provider(&p).to_string(), m, i, o))
+                .collect()
+        })
+        .unwrap_or_default();
+    let providers = st.providers();
+    let shares = pool::usage_shares(&usage, &rows, now, st.n("share_prior_tokens"), &providers);
+    let health = auth_health::load();
+    let claude_ok = claude_pool_ok(cfg, decision, tools);
+    let available = |p: &str| -> bool {
+        let own = auth_health::is_available(&pool_credential(cfg, p), &health);
+        if p == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) {
+            // Served by the Claude Code worker: its own failures bench the Claude plan.
+            return claude_ok
+                && auth_health::is_available(
+                    &pool_credential(cfg, claude_worker::PROVIDER),
+                    &health,
+                )
+                && own;
+        }
+        own
+    };
+    let wl = workload(decision);
+    let limits = real_limits(120.0, &providers);
+    let ranked = pool::rank(
+        wl,
+        util::str_or(decision, "difficulty", "moderate"),
+        &rows,
+        cfg,
+        &shares,
+        &limits,
+        &available,
+        now,
+    );
+    if ranked.is_empty() {
+        return Ok(None);
+    }
+    let short = pool::shortlist(&ranked, cfg);
+    let choices: router::Choices = short
+        .iter()
+        .map(|c| (c.ident(), pool::describe(c, wl, &shares)))
+        .collect();
+    let first = short[0].ident();
+    let (mut picked, mut reason) = router::select_candidate(
+        prompt,
+        &choices,
+        cfg,
+        key,
+        &first,
+        &mut *sink,
+        POOL_INSTRUCTIONS,
+    );
+    if reason.starts_with("model_decision_error") || reason == "no_model_decision" {
+        // OpenRouter Jev unavailable: same choice via the chat backends.
+        let chat: router::ChatFn<'_> = &decision_chat_fn;
+        (picked, reason) = router::select_candidate_via_chat(
+            prompt,
+            &choices,
+            cfg,
+            Some(chat),
+            &first,
+            sink,
+            POOL_INSTRUCTIONS,
+        );
+    }
+    let chosen = short
+        .iter()
+        .find(|c| c.ident() == picked)
+        .unwrap_or(&short[0])
+        .clone();
+    pool::remember(&chosen.provider, &chosen.model);
+    let chosen_id = chosen.ident();
+    let mut failover = vec![via_worker(chosen.as_dict(), cfg)];
+    failover.extend(
+        ranked
+            .iter()
+            .filter(|c| c.ident() != chosen_id)
+            .take(15)
+            .map(|c| via_worker(c.as_dict(), cfg)),
+    );
+    let empty = Default::default();
+    let day = pool::share_at(&shares, pool::DAY).unwrap_or(&empty);
+    let summary = st
+        .target_share
+        .iter()
+        .map(|(p, _)| {
+            format!(
+                "{}={}",
+                p.split('-').next().unwrap_or(p),
+                util::fmt_pct0(day.get(p).copied().unwrap_or(0.0))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(Some((chosen, reason, failover, summary)))
+}
+
+fn decision_chat_fn(
+    provider: &str,
+    model: &str,
+    messages: Value,
+) -> Result<(String, Value), Failure> {
+    let result = subscription_completion(provider, model, &json!({"messages": messages}))?;
+    let content = result
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok((content, util::get(&result, "usage").clone()))
+}
+
+// ------------------------------------------------------------------ route decision
+
+/// Decide the upstream for this request; updates `states[sid]`.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_route(
+    body: &Value,
+    states: &mut Map<String, Value>,
+    cfg: &Value,
+    key: &str,
+    sid: &str,
+    turn_id: &str,
+    client: &Value,
+) -> Result<Value, Failure> {
+    let users: Vec<String> = messages(body)
+        .iter()
+        .filter(|m| util::get_str(m, "role") == Some("user"))
+        .map(user_text)
+        .collect();
+    let latest = users.last().cloned().unwrap_or_default();
+    let prior = states.get(sid).cloned();
+    let mut prior_failure_count = prior
+        .as_ref()
+        .and_then(|p| util::num(util::get(p, "failure_count")))
+        .map(|n| n as i64)
+        .unwrap_or(0);
+    let failure_signal = !latest.trim().is_empty() && is_failure_signal(&latest);
+    if let Some(p) = &prior {
+        if (users.is_empty() || Some(latest.as_str()) == util::get_str(p, "last_user"))
+            && !failure_signal
+        {
+            return Ok(util::get(p, "decision").clone());
+        }
+    }
+    // A tool-only continuation belongs to the last decision.
+    if latest.trim().is_empty() {
+        let (route, _) = router::pick_subscription(cfg, None)?;
+        let decision = json!({"route": "subscription", "provider": route["provider"], "model": route["model"],
+                              "reason": "no_text", "failure_count": 0});
+        states.insert(
+            sid.into(),
+            json!({"decision": decision, "last_user": latest, "task": "", "failure_count": 0}),
+        );
+        return Ok(decision);
+    }
+    let mut state = Map::new();
+    if let Some(p) = &prior {
+        state.insert(
+            sid.into(),
+            json!({"route": p["decision"]["route"], "task": p["task"]}),
+        );
+    }
+    let mut captured: Vec<Value> = Vec::new();
+    let mut cap = |u: Value| captured.push(u);
+    let tools = tools_required(body);
+    let credits: &dyn Fn(&str) -> Result<f64, Failure> = &router::openrouter_balance;
+    let chat: router::ChatFn<'_> = &decision_chat_fn;
+    let mut decision = router::resolve(
+        &latest,
+        sid,
+        cfg,
+        &mut state,
+        key,
+        Some(credits),
+        &mut cap,
+        Some(chat),
+    )?;
+    if failure_signal {
+        prior_failure_count += 1;
+        decision["reason"] = json!("failure_signal");
+        decision["model_reason"] = json!("failure_redecision");
+    }
+    let prior_decision = prior
+        .as_ref()
+        .map(|p| p["decision"].clone())
+        .unwrap_or(Value::Null);
+    if pool_mode(cfg) {
+        // Every new user prompt is re-decided across the whole pool.
+        let selected = match pool_select(&latest, &decision, cfg, key, &mut cap, tools) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(
+                    LOG,
+                    "pool selection failed ({}); using legacy routing", e.type_name
+                );
+                None
+            }
+        };
+        if let Some((chosen, model_reason, failover, summary)) = selected {
+            let provider =
+                via_worker(json!({"provider": chosen.provider}), cfg)["provider"].clone();
+            let o = decision
+                .as_object_mut()
+                .ok_or_else(|| Failure::runtime("invalid decision"))?;
+            o.insert("route".into(), json!("subscription"));
+            o.insert("provider".into(), provider);
+            o.insert("model".into(), json!(chosen.model));
+            o.insert("model_reason".into(), json!(model_reason));
+            o.insert("alternatives".into(), Value::Array(failover));
+            o.insert("pool_shares".into(), json!(summary));
+            o.insert(
+                "pool_score".into(),
+                util::f64v(util::round_to(chosen.score, 3)),
+            );
+        } else {
+            // Every subscription excluded: last resort is OpenRouter.
+            let budget = util::get(util::get(cfg, "routes"), "budget");
+            decision["route"] = json!("budget");
+            decision["provider"] = budget
+                .get("provider")
+                .cloned()
+                .ok_or_else(|| key_error("provider"))?;
+            decision["model"] = budget
+                .get("model")
+                .cloned()
+                .ok_or_else(|| key_error("model"))?;
+            decision["reason"] = json!("all_subscriptions_unavailable");
+            let (m, r) = select_upstream(&latest, &decision, cfg, key, tools, &mut cap)?;
+            decision["model"] = json!(m);
+            decision["model_reason"] = json!(r);
+        }
+    } else if prior.is_some()
+        && util::get_str(&decision, "reason") == Some("same_task")
+        && util::get(&decision, "provider") == util::get(&prior_decision, "provider")
+    {
+        if failure_signal {
+            let (m, r) = select_upstream(&latest, &decision, cfg, key, tools, &mut cap)?;
+            decision["model"] = json!(m);
+            decision["model_reason"] = json!(r);
+        } else {
+            decision["model"] = prior_decision["model"].clone();
+            decision["model_reason"] = json!("same_task");
+        }
+    } else {
+        match select_upstream(&latest, &decision, cfg, key, tools, &mut cap) {
+            Ok((m, r)) => {
+                decision["model"] = json!(m);
+                decision["model_reason"] = json!(r);
+            }
+            Err(e) => {
+                if util::get_str(&decision, "provider") != Some("openrouter") {
+                    return Err(e);
+                }
+                warn!(
+                    LOG,
+                    "OpenRouter catalog unavailable ({}); using subscription", e.type_name
+                );
+                let (route, _) = router::pick_subscription(cfg, None)?;
+                decision["route"] = json!("subscription");
+                decision["provider"] = route["provider"].clone();
+                decision["model"] = route["model"].clone();
+                decision["model_reason"] = json!("catalog_unavailable");
+                let (m, _) = select_upstream(&latest, &decision, cfg, key, tools, &mut cap)?;
+                decision["model"] = json!(m);
+            }
+        }
+    }
+    if util::get(cfg, "fallback_free_only") == &Value::Bool(true)
+        && util::get_str(&decision, "route") == Some("budget")
+    {
+        decision = free_fallback(body, &decision, cfg, key, &mut cap)?;
+    }
+    decision["failure_count"] = json!(if failure_signal {
+        prior_failure_count
+    } else {
+        0
+    });
+    let decision = delegate_to_claude_worker(decision, cfg);
+    // One ledger entry per real decision API response, including model selection.
+    for usage in &captured {
+        record(ledger::Event {
+            session: sid,
+            kind: "decision",
+            provider: "openrouter",
+            model: s(cfg, "decision_model"),
+            workload: "routing",
+            status: "complete",
+            reason: s(&decision, "reason"),
+            model_reason: s(&decision, "model_reason"),
+            route: s(&decision, "route"),
+            usage: Some(usage),
+            cost_basis: cost_basis(Some(usage)),
+            turn_id,
+            client: Some(client),
+            ..Default::default()
+        });
+    }
+    let task = state
+        .get(sid)
+        .map(|v| v["task"].clone())
+        .unwrap_or(json!(""));
+    states.insert(
+        sid.into(),
+        json!({"decision": decision, "last_user": latest, "task": task,
+               "failure_count": decision.get("failure_count").cloned().unwrap_or(json!(0))}),
+    );
+    Ok(decision)
+}
+
+/// Jev chooses only live, zero-priced candidates; no paid escape hatch.
+pub fn free_fallback(
+    body: &Value,
+    decision: &Value,
+    cfg: &Value,
+    key: &str,
+    sink: router::UsageSink<'_>,
+) -> Result<Value, Failure> {
+    let prompt = messages(body)
+        .iter()
+        .rev()
+        .find(|m| util::get_str(m, "role") == Some("user"))
+        .map(user_text)
+        .unwrap_or_default();
+    // Conservative bound, including tools and the requested output budget.
+    let max_tokens = util::num(util::get(body, "max_tokens"))
+        .filter(|n| *n != 0.0)
+        .unwrap_or(4096.0);
+    let context = util::char_len(&util::py_dumps(body, false, false)) as f64 + max_tokens.trunc();
+    let mut candidates = catalog::free_models(key, tools_required(body), context)?;
+    if candidates.is_empty() {
+        return Err(Failure::runtime(
+            "No verified free model matches this request; paid fallback blocked",
+        ));
+    }
+    let (scores, metric) = catalog::benchmark_scores(key, workload(decision));
+    let by_key = catalog::index_scores_by_key(&scores);
+    let sort_key = |m: &Value| {
+        (
+            catalog::catalog_score(&by_key, m).unwrap_or(-1.0),
+            util::num(util::get(m, "created")).unwrap_or(0.0),
+        )
+    };
+    candidates.sort_by(|a, b| {
+        sort_key(b)
+            .partial_cmp(&sort_key(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let choices: router::Choices = candidates
+        .iter()
+        .map(|m| {
+            let desc = json!({"name": m.get("name"), "context": m.get("context_length"), "benchmark": metric,
+                              "score": catalog::catalog_score(&by_key, m),
+                              "description": util::take_chars(s(m, "description"), 600), "price": "verified zero"});
+            (s(m, "id").to_string(), util::py_dumps(&desc, true, false))
+        })
+        .collect();
+    let first = s(&candidates[0], "id").to_string();
+    let (mut picked, reason) = router::select_candidate(
+        &prompt,
+        &choices,
+        cfg,
+        key,
+        &first,
+        sink,
+        router::SELECT_INSTRUCTIONS,
+    );
+    if !choices.iter().any(|(id, _)| *id == picked) {
+        picked = first;
+    }
+    let remaining: Vec<Value> = candidates
+        .iter()
+        .map(|m| s(m, "id"))
+        .filter(|id| *id != picked)
+        .map(|id| json!(id))
+        .collect();
+    Ok(util::merged(
+        decision,
+        vec![
+            ("route", json!("budget")),
+            ("provider", json!("openrouter")),
+            ("model", json!(picked)),
+            ("free_only", json!(true)),
+            ("free_remaining", Value::Array(remaining)),
+            ("reason", json!("free_fallback")),
+            ("model_reason", json!(reason)),
+        ],
+    ))
+}
+
+/// Hand a prompt to the Claude Code worker when policy asks for it.
+pub fn delegate_to_claude_worker(decision: Value, cfg: &Value) -> Value {
+    if !claude_worker::wants(cfg, &decision) {
+        return decision;
+    }
+    let mut chain: Vec<Value> = util::get(&decision, "alternatives")
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if chain.is_empty() {
+        let subs = util::get(util::get(cfg, "routes"), "subscription");
+        chain = subs
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![subs.clone()]);
+    }
+    if util::get_str(&decision, "route") == Some("subscription")
+        && !chain.iter().any(|c| {
+            c.get("provider") == decision.get("provider") && c.get("model") == decision.get("model")
+        })
+    {
+        chain.insert(
+            0,
+            json!({"provider": decision["provider"], "model": decision["model"]}),
+        );
+    }
+    let wcfg = claude_worker::config(cfg);
+    let model = match util::get(&wcfg, "model") {
+        v if util::truthy(v) => v.clone(),
+        _ => json!("claude-code"),
+    };
+    util::merged(
+        &decision,
+        vec![
+            ("route", json!("subscription")),
+            ("provider", json!(claude_worker::PROVIDER)),
+            ("model", model),
+            ("reason", json!(s(&decision, "reason"))),
+            ("model_reason", json!("claude_worker_delegate")),
+            ("alternatives", Value::Array(chain)),
+        ],
+    )
+}
+
+pub fn subscription_completion(
+    provider: &str,
+    model: &str,
+    body: &Value,
+) -> Result<Value, Failure> {
+    let body = util::merged(body, vec![("stream", json!(false))]);
+    match provider {
+        p if OPENCODE_PROVIDERS.contains(&p) => go::complete(&body, model),
+        "anthropic" => Err(Failure::new(
+            "ClaudeSubscriptionUnsupportedError",
+            Kind::Other,
+            "Claude subscription inference is unsupported in Routewise's standalone OpenAI-compatible proxy. \
+             Anthropic does not permit third-party subscription credential routing. Use the unmodified Claude Code \
+             binary with your own Anthropic sign-in (the Claude Code worker). No tokens are read or reused; no metered \
+             fallback is performed. See https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use .",
+        )),
+        "openai-codex" => codex::complete(&body, model),
+        _ => Err(Failure::value(format!("Unsupported subscription provider: {}", provider))),
+    }
+}
+
+pub fn subscription_payload(result: Value) -> Result<Value, Failure> {
+    let choice = result
+        .pointer("/choices/0")
+        .ok_or_else(|| Failure::new("KeyError", Kind::Other, "'choices'"))?;
+    if !util::get(choice, "message").is_object() {
+        return Err(Failure::value("Invalid subscription completion"));
+    }
+    let usage = match util::get(&result, "usage") {
+        v if util::truthy(v) => v.clone(),
+        _ => json!({}),
+    };
+    Ok(util::merged(
+        &result,
+        vec![("model", json!("auto")), ("usage", usage)],
+    ))
+}
+
+pub fn stream_chunks(payload: &Value) -> Vec<Value> {
+    let base = json!({"id": payload["id"], "object": "chat.completion.chunk", "created": payload["created"], "model": "auto"});
+    let chunk = |delta: Value, finish: Value| {
+        util::merged(
+            &base,
+            vec![(
+                "choices",
+                json!([{"index": 0, "delta": delta, "finish_reason": finish}]),
+            )],
+        )
+    };
+    let msg = &payload["choices"][0]["message"];
+    let mut out = vec![chunk(json!({"role": "assistant"}), Value::Null)];
+    if util::truthy(util::get(msg, "content")) {
+        out.push(chunk(json!({"content": msg["content"]}), Value::Null));
+    }
+    for (i, tc) in util::get(msg, "tool_calls")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let mut call = Map::new();
+        call.insert("index".into(), json!(i));
+        if let Some(o) = tc.as_object() {
+            for (k, v) in o {
+                call.insert(k.clone(), v.clone());
+            }
+        }
+        out.push(chunk(
+            json!({"tool_calls": [Value::Object(call)]}),
+            Value::Null,
+        ));
+    }
+    out.push(chunk(
+        json!({}),
+        payload["choices"][0]["finish_reason"].clone(),
+    ));
+    out
+}
+
+fn sse_line(v: &Value) -> Vec<u8> {
+    format!("data: {}\n\n", v).into_bytes()
+}
+
+/// While a long worker turn runs, keep a streaming client alive with empty-delta chunks.
+fn with_heartbeat<T>(body: &Value, sink: &Sink, f: impl FnOnce() -> T) -> T {
+    if !util::truthy(util::get(body, "stream")) {
+        return f();
+    }
+    sink.open_sse(200);
+    let chunk = json!({"id": format!("chatcmpl-rw-{}", util::uuid_hex()), "object": "chat.completion.chunk",
+                       "created": util::now_i(), "model": "auto",
+                       "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]});
+    let data = sse_line(&chunk);
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let beat_sink = sink.clone();
+        scope.spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stop_rx.recv_timeout(Duration::from_secs(HEARTBEAT_SECONDS))
+            {
+                if beat_sink.write(data.clone()).is_err() {
+                    return;
+                }
+            }
+        });
+        let out = f();
+        drop(stop_tx);
+        out
+    })
+}
+
+/// Shared inputs for executing one decided request.
+struct Exec<'a> {
+    cfg: &'a Value,
+    key: &'a str,
+    body: &'a Value,
+    turn: &'a Turn,
+    sink: &'a Sink,
+}
+
+impl Exec<'_> {
+    /// Execute a subscription-route completion, failing over across candidates and
+    /// finally degrading to the budget route. `Ok(None)` when OpenRouter already replied.
+    fn run_subscription(&self, mut decision: Value) -> Result<Option<Value>, Failure> {
+        let cfg = self.cfg;
+        let raw = match util::get(&decision, "alternatives") {
+            v if util::truthy(v) => v.clone(),
+            _ => util::get(util::get(cfg, "routes"), "subscription").clone(),
+        };
+        let candidates: Vec<Value> = raw.as_array().cloned().unwrap_or_else(|| vec![raw.clone()]);
+        let mut tried: Vec<String> = Vec::new();
+        loop {
+            if s(&decision, "provider") == CLAUDE_POOL_PROVIDER
+                && !anthropic_direct(cfg)
+                && claude_worker_ready(cfg)
+            {
+                decision["provider"] = json!(claude_worker::PROVIDER);
+            }
+            let provider = s(&decision, "provider").to_string();
+            let model = s(&decision, "model").to_string();
+            let started = Instant::now();
+            let result = (|| -> Result<Value, Failure> {
+                if provider == CLAUDE_POOL_PROVIDER && !anthropic_direct(cfg) {
+                    return Err(Failure::new(
+                        "ClaudeRouteDisabled",
+                        Kind::Other,
+                        "Anthropic direct is off and the Claude Code worker is unavailable; enable one of them on the dashboard Claude Code page",
+                    ));
+                }
+                let completion = if provider == claude_worker::PROVIDER {
+                    with_heartbeat(self.body, self.sink, || {
+                        claude_worker::complete(self.body, &model, &self.turn.sid, cfg)
+                    })?
+                } else {
+                    subscription_completion(&provider, &model, self.body)?
+                };
+                subscription_payload(completion)
+            })();
+            let exc = match result {
+                Ok(payload) => {
+                    let latency = elapsed_ms(started);
+                    record_inference(
+                        self.turn,
+                        &decision,
+                        &provider,
+                        &model,
+                        "complete",
+                        payload.get("usage"),
+                        "subscription",
+                        None,
+                        latency,
+                    );
+                    live_delivered(self.turn, &provider, &model, workload(&decision), latency);
+                    return Ok(Some(payload));
+                }
+                Err(e) => e,
+            };
+            tried.push(provider.clone());
+            if pool_provider(&provider) == CLAUDE_POOL_PROVIDER {
+                tried.push(CLAUDE_POOL_PROVIDER.into());
+                tried.push(claude_worker::PROVIDER.into());
+            }
+            let remaining: Vec<&Value> = candidates
+                .iter()
+                .filter(|c| !tried.iter().any(|t| t == s(c, "provider")))
+                .collect();
+            let free_only = util::get(cfg, "fallback_free_only") == &Value::Bool(true);
+            let budget = util::get(util::get(cfg, "routes"), "budget");
+            let target = match remaining.first() {
+                Some(c) => format!("{}/{}", s(c, "provider"), s(c, "model")),
+                None => format!(
+                    "budget route ({})",
+                    if free_only {
+                        "free OpenRouter model".to_string()
+                    } else {
+                        format!("{}/{}", s(budget, "provider"), s(budget, "model"))
+                    }
+                ),
+            };
+            record_inference(
+                self.turn,
+                &decision,
+                &provider,
+                &model,
+                "error",
+                None,
+                "subscription",
+                Some((error_class(&exc), error_detail(&exc, Some(&target)))),
+                elapsed_ms(started),
+            );
+            if exc
+                .status
+                .map(|c| QUOTA_STATUS_CODES.contains(&c))
+                .unwrap_or(false)
+            {
+                auth_health::record_failure(
+                    &pool_credential(cfg, &provider),
+                    pool::backoff_from_error(&exc, auth_health::AUTH_FAIL_BACKOFF),
+                );
+            }
+            let code = exc
+                .status
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| util::take_chars(&exc.message, 200));
+            if let Some(next) = remaining.first() {
+                warn!(
+                    LOG,
+                    "Subscription {} failed ({}: {}); trying next candidate",
+                    provider,
+                    exc.type_name,
+                    code
+                );
+                decision = util::merged(
+                    &decision,
+                    vec![
+                        ("provider", next["provider"].clone()),
+                        ("model", next["model"].clone()),
+                        ("reason", json!("quota_exhausted_failover")),
+                        ("model_reason", json!(format!("failover_from_{}", provider))),
+                    ],
+                );
+                continue;
+            }
+            warn!(
+                LOG,
+                "All subscription credentials exhausted/failed ({}: {}); degrading to budget route",
+                exc.type_name,
+                code
+            );
+            decision = if free_only {
+                free_fallback(self.body, &decision, cfg, self.key, &mut |_| {})?
+            } else {
+                util::merged(
+                    &decision,
+                    vec![
+                        ("route", json!("budget")),
+                        (
+                            "provider",
+                            budget
+                                .get("provider")
+                                .cloned()
+                                .ok_or_else(|| key_error("provider"))?,
+                        ),
+                        (
+                            "model",
+                            budget
+                                .get("model")
+                                .cloned()
+                                .ok_or_else(|| key_error("model"))?,
+                        ),
+                        ("reason", json!("all_subscriptions_exhausted")),
+                    ],
+                )
+            };
+            self.openrouter(decision)?;
+            return Ok(None);
+        }
+    }
+
+    /// Relay to OpenRouter (streaming or not), retrying the next free model when allowed.
+    fn openrouter(&self, mut decision: Value) -> Result<(), Failure> {
+        loop {
+            let model = s(&decision, "model").to_string();
+            let mut started = false;
+            let mut usage: Option<Value> = None;
+            let t0 = Instant::now();
+            let stream = util::truthy(util::get(self.body, "stream"));
+            let attempt =
+                self.openrouter_attempt(&decision, &model, stream, &mut started, &mut usage);
+            let exc = match attempt {
+                Ok(Step::Done(payload)) => {
+                    let latency = elapsed_ms(t0);
+                    record_inference(
+                        self.turn,
+                        &decision,
+                        s(&decision, "provider"),
+                        &model,
+                        "complete",
+                        usage.as_ref(),
+                        cost_basis(usage.as_ref()),
+                        None,
+                        latency,
+                    );
+                    live_delivered(
+                        self.turn,
+                        s(&decision, "provider"),
+                        &model,
+                        workload(&decision),
+                        latency,
+                    );
+                    if let Some(p) = payload {
+                        self.sink.send_json(200, &p);
+                    }
+                    return Ok(());
+                }
+                Ok(Step::Retry(next)) => {
+                    decision = next;
+                    continue;
+                }
+                Err(e) => e,
+            };
+            let class = if started {
+                "stream_interrupted"
+            } else {
+                error_class(&exc)
+            };
+            record_inference(
+                self.turn,
+                &decision,
+                s(&decision, "provider"),
+                &model,
+                "error",
+                usage.as_ref(),
+                cost_basis(usage.as_ref()),
+                Some((class, error_detail(&exc, None))),
+                elapsed_ms(t0),
+            );
+            let code = if exc.kind == Kind::Http {
+                exc.status.unwrap_or(502)
+            } else {
+                502
+            };
+            warn!(LOG, "OpenRouter failed ({})", exc.type_name);
+            if started {
+                let _ = self.sink.write(b"data: {\"error\":{\"message\":\"OpenRouter stream interrupted\"}}\n\ndata: [DONE]\n\n".to_vec());
+                return Ok(());
+            }
+            let remaining = util::get(&decision, "free_remaining")
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if util::truthy(util::get(&decision, "free_only")) && !remaining.is_empty() {
+                decision = util::merged(
+                    &decision,
+                    vec![
+                        ("model", remaining[0].clone()),
+                        ("free_remaining", Value::Array(remaining[1..].to_vec())),
+                    ],
+                );
+                continue;
+            }
+            if self.sink.sse_open() {
+                self.sink.sse_error("OpenRouter request failed");
+            } else {
+                self.sink.send_json(
+                    code,
+                    &json!({"error": {"message": "OpenRouter request failed", "code": code}}),
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    fn openrouter_attempt(
+        &self,
+        decision: &Value,
+        model: &str,
+        stream: bool,
+        started: &mut bool,
+        usage: &mut Option<Value>,
+    ) -> Result<Step, Failure> {
+        let key = self.key;
+        if key.is_empty() {
+            return Err(Failure::runtime("OPENROUTER_API_KEY missing"));
+        }
+        let mut outbound = self.body.as_object().cloned().unwrap_or_default();
+        outbound.insert("model".into(), json!(model));
+        if util::get(self.cfg, "fallback_free_only") == &Value::Bool(true)
+            && s(decision, "route") == "budget"
+        {
+            if !util::truthy(util::get(decision, "free_only")) {
+                return Ok(Step::Retry(free_fallback(
+                    self.body,
+                    decision,
+                    self.cfg,
+                    key,
+                    &mut |_| {},
+                )?));
+            }
+            let allowed = catalog::free_models(key, tools_required(self.body), 0.0)?;
+            if !allowed.iter().any(|m| s(m, "id") == model) {
+                return Err(Failure::runtime(
+                    "Free model price/availability changed; paid fallback blocked",
+                ));
+            }
+            // Prevent caller-supplied alternate paid models and charged plugins.
+            for field in ["models", "route", "plugins", "transforms", "provider"] {
+                outbound.remove(field);
+            }
+            outbound.insert(
+                "provider".into(),
+                json!({"max_price": {"prompt": 0, "completion": 0, "request": 0}}),
+            );
+        }
+        if stream {
+            let mut opts = util::get(self.body, "stream_options")
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            opts.insert("include_usage".into(), json!(true));
+            outbound.insert("stream_options".into(), Value::Object(opts));
+        }
+        let outbound = Value::Object(outbound);
+        let req = Request::new("https://openrouter.ai/api/v1/chat/completions", 180.0).bearer(key);
+        if !stream {
+            let mut payload = req.post_json(&outbound)?;
+            *usage = payload.get("usage").cloned();
+            if let Some(o) = payload.as_object_mut() {
+                o.insert("model".into(), json!("auto"));
+            }
+            return Ok(Step::Done(Some(payload)));
+        }
+        let (status, mut reader) = req.post_stream(&outbound)?;
+        self.sink.open_sse(status);
+        *started = true;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader
+                .read_until(b'\n', &mut line)
+                .map_err(crate::http::stream_failure)?;
+            if n == 0 {
+                break;
+            }
+            let mut out = line.clone();
+            if line.starts_with(b"data: ") && line.trim_ascii() != b"data: [DONE]" {
+                let mut event: Value = serde_json::from_slice(&line[6..])
+                    .map_err(|e| Failure::new("JSONDecodeError", Kind::Value, e.to_string()))?;
+                if util::truthy(util::get(&event, "error")) {
+                    return Err(Failure::runtime("upstream stream error"));
+                }
+                if event.get("usage").map(Value::is_object).unwrap_or(false) {
+                    *usage = event.get("usage").cloned();
+                }
+                if let Some(o) = event.as_object_mut() {
+                    o.insert("model".into(), json!("auto"));
+                }
+                out = format!("data: {}\n", event).into_bytes();
+            }
+            self.sink.write(out).map_err(|_| {
+                Failure::new("BrokenPipeError", Kind::Connection, "client disconnected")
+            })?;
+        }
+        Ok(Step::Done(None))
+    }
+}
+
+enum Step {
+    /// Answered; `Some(payload)` still has to be sent (non-streaming).
+    Done(Option<Value>),
+    /// Re-run with a new decision (free-only fallback).
+    Retry(Value),
+}
+
+// ------------------------------------------------------------------ handlers
+
+const ACTIVITY_FILTERS: [&str; 6] = ["machine", "harness", "provider", "model", "kind", "status"];
+
+/// Non-management GET routes (after the dashboard).
+pub fn get(app: &App, req: &Req, sink: &Sink) {
+    let route = req.route();
+    let result = (|| -> Result<(), String> {
+        if route == "/api/usage" {
+            let Ok(hours) = req
+                .q1("hours")
+                .unwrap_or_else(|| "24".into())
+                .trim()
+                .parse::<i64>()
+            else {
+                sink.error(400, "hours must be an integer");
+                return Ok(());
+            };
+            let by = if req.q1("by").as_deref() == Some("model") {
+                "model"
+            } else {
+                "provider"
+            };
+            sink.send_json(
+                200,
+                &ledger::usage_report(hours, by, 8).map_err(|e| e.to_string())?,
+            );
+            return Ok(());
+        }
+        if route == "/api/activity" {
+            let mut filters = Map::new();
+            for k in ACTIVITY_FILTERS {
+                if let Some(v) = req.q1(k) {
+                    filters.insert(k.into(), json!(v));
+                }
+            }
+            let int = |k: &str, d: i64| -> Result<Option<i64>, ()> {
+                match req.q1(k) {
+                    None => Ok(if d < 0 { None } else { Some(d) }),
+                    Some(v) => v.trim().parse().map(Some).map_err(|_| ()),
+                }
+            };
+            let (Ok(limit), Ok(before), Ok(days)) =
+                (int("limit", 200), int("before_id", -1), int("days", 30))
+            else {
+                sink.error(400, "limit, before_id and days must be integers");
+                return Ok(());
+            };
+            let data = ledger::activity(&filters, limit.unwrap_or(200), before, days.unwrap_or(30))
+                .map_err(|e| e.to_string())?;
+            sink.send_json(200, &redact_details(app, req, data, "events"));
+            return Ok(());
+        }
+        let cfg = app.cfg();
+        match req.path.as_str() {
+            "/api/stats" => {
+                let mut stats = ledger::snapshot().map_err(|e| e.to_string())?;
+                let machine = management::machine_label().unwrap_or_else(|| "—".into());
+                stats["identity"] = json!({"machine": machine, "hostname": util::hostname(),
+                                           "routing_mode": util::str_or(&cfg, "routing_mode", "legacy")});
+                sink.send_json(200, &redact_details(app, req, stats, "recent"));
+            }
+            "/api/config" => sink.send_json(200, &cfg),
+            "/api/matrix" => {
+                let data = std::fs::read_to_string(matrix_path(&cfg))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                let or_default = |k: &str, d: Value| match util::get(&data, k) {
+                    v if util::truthy(v) => v.clone(),
+                    _ => d,
+                };
+                let mut providers = pool::settings(&cfg).providers();
+                providers.sort();
+                let mut out = json!({
+                    "generated_at": util::get(&data, "generated_at"),
+                    "workloads": or_default("workloads", json!([])),
+                    "benchmarks": or_default("benchmarks", json!({})),
+                    "models": or_default("models", json!([])),
+                    "pool_providers": providers,
+                    "routing_mode": util::str_or(&cfg, "routing_mode", "legacy"),
+                    "fallback_free_only": util::truthy(util::get(&cfg, "fallback_free_only")),
+                });
+                merge_into(&mut out, matrix::matrix_status(&cfg));
+                sink.send_json(200, &out);
+            }
+            "/api/integrations/status" => sink.send_json(200, &management::status(app)),
+            "/health" => {
+                let mut out = json!({"status": "ok"});
+                merge_into(&mut out, matrix::matrix_status(&cfg));
+                sink.send_json(200, &out);
+            }
+            "/v1/models" => {
+                sink.send_json(200, &json!({"object": "list", "data": [{"id": "auto", "object": "model", "owned_by": "routewise"}]}))
+            }
+            p if p.starts_with("/api/limits") => {
+                let mut providers: Vec<String> = util::get(util::get(&cfg, "pool"), "target_share")
+                    .as_object()
+                    .map(|o| o.keys().cloned().collect())
+                    .unwrap_or_default();
+                if providers.is_empty() {
+                    providers.push("openai-codex".into());
+                }
+                // Claude Code runs on the Claude plan: report it once, under the pool name.
+                if claude_worker::enabled(&cfg)
+                    && !providers.iter().any(|p| p == CLAUDE_POOL_PROVIDER || p == claude_worker::PROVIDER)
+                {
+                    providers.push(claude_worker::PROVIDER.into());
+                }
+                let ttl = if req.q1("refresh").is_some() { 0.0 } else { 120.0 };
+                let mut data = real_limits(ttl, &providers);
+                if data.contains_key(CLAUDE_POOL_PROVIDER) {
+                    data.remove(claude_worker::PROVIDER);
+                }
+                if let Some(credits) = catalog::openrouter_limits(&app.key(), 60.0) {
+                    data.insert("openrouter".into(), credits);
+                }
+                sink.send_json(200, &Value::Object(data));
+            }
+            _ => sink.error(404, "not found"),
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        warn!(LOG, "GET {} failed: {}", route, e);
+        sink.error(500, "internal error");
+    }
+}
+
+fn merge_into(target: &mut Value, extra: Value) {
+    if let (Some(t), Value::Object(e)) = (target.as_object_mut(), extra) {
+        t.extend(e);
+    }
+}
+
+const ROLES: [&str; 6] = [
+    "system",
+    "developer",
+    "user",
+    "assistant",
+    "tool",
+    "function",
+];
+
+/// POST /v1/chat/completions.
+pub fn chat(app: &App, req: &Req, body: Value, sink: &Sink) -> Result<(), Failure> {
+    let client = clients::identify(&req.headers, &req.peer);
+    let msgs = messages(&body);
+    if util::get_str(&body, "model") != Some("auto") || msgs.is_empty() {
+        sink.error(400, "model must be auto and messages nonempty");
+        return Ok(());
+    }
+    let sid = util::sha256_hex(session_key(&body, &req.headers).as_bytes())[..12].to_string();
+    // Opaque per-turn correlation id for the evolution/linkage feature.
+    let explicit_turn = match req.header("X-Routewise-Turn") {
+        "" => req.header("X-Jev-Turn"),
+        v => v,
+    };
+    let turn_id = if explicit_turn.is_empty() {
+        util::uuid_hex()
+    } else {
+        util::take_chars(explicit_turn, 200)
+    };
+    if msgs
+        .iter()
+        .any(|m| !m.is_object() || !ROLES.contains(&util::str_or(m, "role", "\u{0}")))
+    {
+        sink.error(400, "invalid message structure");
+        return Ok(());
+    }
+    let cfg = app.cfg();
+    let key = app.key();
+    let eval_ctx = live_observe(&sid, msgs, &cfg);
+    let decision = {
+        let _guard = app.lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Lazy matrix refresh: a stale matrix is rebuilt in the background.
+        matrix::maybe_refresh(&cfg, &key);
+        let mut states = app.states.lock().unwrap_or_else(|e| e.into_inner());
+        choose_route(&body, &mut states, &cfg, &key, &sid, &turn_id, &client)?
+    };
+    let fmt_opt = |k: &str, d: &str| match util::get(&decision, k) {
+        Value::Null => d.to_string(),
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    };
+    info!(
+        LOG,
+        "session={} workload={} difficulty={} route={} provider={} model={} reason={} model_reason={} score={} shares24h=[{}]",
+        sid,
+        fmt_opt("workload", "general"),
+        fmt_opt("difficulty", "-"),
+        fmt_opt("route", ""),
+        fmt_opt("provider", ""),
+        fmt_opt("model", ""),
+        fmt_opt("reason", ""),
+        fmt_opt("model_reason", ""),
+        fmt_opt("pool_score", "-"),
+        fmt_opt("pool_shares", "")
+    );
+    let turn = Turn {
+        sid,
+        turn_id,
+        client,
+        eval_ctx,
+    };
+    let exec = Exec {
+        cfg: &cfg,
+        key: &key,
+        body: &body,
+        turn: &turn,
+        sink,
+    };
+    if s(&decision, "provider") == "openrouter" {
+        return exec.openrouter(decision);
+    }
+    let Some(payload) = exec.run_subscription(decision)? else {
+        return Ok(());
+    };
+    if !util::truthy(util::get(&body, "stream")) {
+        sink.send_json(200, &payload);
+        return Ok(());
+    }
+    sink.open_sse(200);
+    for chunk in stream_chunks(&payload) {
+        if sink.write(sse_line(&chunk)).is_err() {
+            return Ok(());
+        }
+    }
+    let _ = sink.write(b"data: [DONE]\n\n".to_vec());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_redacts_tokens() {
+        let out = scrub(
+            "failed: Bearer abc.def sk-or-v1-1234567890abcdef\n next",
+            1000,
+        );
+        assert_eq!(out, "failed: [redacted] [redacted] next");
+    }
+
+    #[test]
+    fn failure_signals() {
+        assert!(is_failure_signal("Bu hâlâ olmadı"));
+        assert!(is_failure_signal("it doesn't work"));
+        assert!(!is_failure_signal("thanks, great"));
+    }
+
+    #[test]
+    fn error_classes() {
+        let http = |c| Failure::new("HTTPError", Kind::Http, "x").with_status(Some(c));
+        assert_eq!(error_class(&http(429)), "quota");
+        assert_eq!(error_class(&http(401)), "auth");
+        assert_eq!(error_class(&http(503)), "upstream_5xx");
+        assert_eq!(error_class(&http(404)), "upstream_http");
+        assert_eq!(error_class(&Failure::timeout("t")), "timeout");
+        assert_eq!(
+            error_class(&Failure::new("URLError", Kind::Connection, "x")),
+            "connection"
+        );
+        assert_eq!(error_class(&Failure::runtime("x")), "internal");
+    }
+
+    #[test]
+    fn chunks_from_payload() {
+        let payload = json!({"id": "c1", "created": 1, "choices": [{"message": {"role": "assistant", "content": "hi",
+            "tool_calls": [{"id": "t", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+            "finish_reason": "tool_calls"}]});
+        let chunks = stream_chunks(&payload);
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(
+            chunks[2]["choices"][0]["delta"]["tool_calls"][0]["index"],
+            0
+        );
+        assert_eq!(chunks[3]["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn delegate_keeps_chain() {
+        let cfg =
+            json!({"routes": {"subscription": [{"provider": "openai-codex", "model": "gpt"}]}});
+        let d = json!({"route": "subscription", "provider": "openai-codex", "model": "gpt"});
+        // Worker disabled by default: decision unchanged.
+        assert_eq!(delegate_to_claude_worker(d.clone(), &cfg), d);
+    }
+}

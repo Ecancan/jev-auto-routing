@@ -54,16 +54,13 @@ DASHBOARD_MIME_TYPES = {
     ".json": "application/json; charset=utf-8",
     ".webmanifest": "application/manifest+json",
 }
-# The legacy single-file dashboard has inline <script>/<style> blocks, so it
-# keeps the looser policy it always shipped with. The React build is pure
-# external files, so script-src drops 'unsafe-inline' entirely. style-src
+# The React build is pure external files, so script-src drops 'unsafe-inline'
+# entirely. style-src
 # keeps 'unsafe-inline' only because one component (the model-breakdown bar
 # chart) sets a computed `style={{ width }}` attribute at runtime; every
 # other style is an external stylesheet. default-src 'none' already denies
 # object-src/etc. by the CSP fetch-directive fallback, so those aren't
 # repeated here.
-LEGACY_DASHBOARD_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 REACT_DASHBOARD_CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                        "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
                        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -737,7 +734,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def send_dashboard_file(self, path, mime, cache_control, csp):
-        """Common response path for every file under /dashboard, legacy or React."""
+        """Common response path for every file under /dashboard."""
         data = path.read_bytes()
         self.send_response(200)
         self.send_header("Cache-Control", cache_control)
@@ -750,23 +747,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def serve_dashboard_index(self):
-        """`index.html` is never cached (it names the current hashed asset
-        filenames), and gets the tightened CSP only when the React build is
-        actually present; otherwise fall back to the legacy single file."""
+        """`index.html` is never cached: it names the current hashed asset filenames."""
         index = paths.dashboard_index()
         if index.is_file():
             return self.send_dashboard_file(index, "text/html; charset=utf-8", "no-store", REACT_DASHBOARD_CSP)
-        legacy = paths.dashboard_html()
-        if legacy.is_file():
-            return self.send_dashboard_file(legacy, "text/html; charset=utf-8", "no-store", LEGACY_DASHBOARD_CSP)
         return self.send_json(404, {"error": {"message": "dashboard not installed"}})
 
     def serve_dashboard_asset(self, rel_path):
         """Serve a file from the React build directory, e.g. /dashboard/assets/<hash>.js
         or /dashboard/favicon.svg. Rejects traversal, symlink escapes and any
         extension outside the allowlist; 404s (never 403) so a prober learns
-        nothing about what exists. Without a React build there is nothing to
-        serve here -- the legacy dashboard is one inline file with no sub-paths."""
+        nothing about what exists."""
         if not paths.dashboard_index().is_file():
             return self.send_json(404, {"error": {"message": "not found"}})
         decoded = urllib.parse.unquote(rel_path)

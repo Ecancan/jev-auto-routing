@@ -114,10 +114,6 @@ pub fn routes_example() -> PathBuf {
     data_dir().join("routes.example.json")
 }
 
-pub fn dashboard_html() -> PathBuf {
-    data_dir().join("dashboard.html")
-}
-
 pub fn dashboard_dir() -> PathBuf {
     data_dir().join("dashboard")
 }

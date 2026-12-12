@@ -87,12 +87,6 @@ def routes_example() -> Path:
     return data_dir() / "routes.example.json"
 
 
-def dashboard_html() -> Path:
-    """Legacy single-file dashboard, kept as the fallback when the React
-    build (``dashboard_dir()``) has not been built/shipped."""
-    return data_dir() / "dashboard.html"
-
-
 def dashboard_dir() -> Path:
     """React dashboard build output: ``index.html`` plus hashed ``assets/``."""
     return data_dir() / "dashboard"

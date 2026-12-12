@@ -60,8 +60,8 @@ flowchart TD
 
 The dashboard is a separate React + TypeScript + Vite project in `dashboard/`
 whose build output is committed into the package, so a plain `pip install -e .`
-never needs Node at runtime. The proxy serves it directly, falling back to the
-legacy single-file dashboard when the build is absent.
+never needs Node at runtime. The proxy serves it directly and returns 404 when
+the build is absent.
 
 ```mermaid
 flowchart TD
@@ -70,9 +70,8 @@ flowchart TD
 
     Req["GET /dashboard or /dashboard/assets/*"] --> Chk{"Build dir present?"}
     Chk -->|"yes"| React["Serve React index.html / asset<br/>script-src 'self', no unsafe-inline<br/>index: no-store · assets: immutable"]
-    Chk -->|"no"| Legacy["Serve legacy data/dashboard.html<br/>looser CSP for its inline script/style"]
+    Chk -->|"no"| Missing["404 dashboard not installed"]
     React --> Guard["Loopback Host check · foreign-Origin reject<br/>path-traversal/extension allowlist · nosniff · frame-ancestors none"]
-    Legacy --> Guard
     Guard --> Resp["200 response, or 404<br/>(never 403 — a prober learns nothing)"]
 
     UI["Dashboard UI"] -->|"e-mail + password"| Sess["POST /api/session -> HttpOnly cookie"]

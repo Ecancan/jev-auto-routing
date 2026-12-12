@@ -1,8 +1,7 @@
 """Static serving of the dashboard under /dashboard and /dashboard/<asset>.
 
 Covers path safety (traversal, symlink escape, extension allowlist), MIME
-types, caching headers, the strict CSP on the React build, and the legacy
-single-file fallback when no build is shipped.
+types, caching headers, the strict CSP on the React build, and the 404 when no build is shipped.
 """
 import copy
 import http.client
@@ -140,8 +139,8 @@ class DashboardHTTPTests(unittest.TestCase):
         self.assertNotIn(self.handler.local_token.encode(), data)
 
 
-class DashboardFallbackTests(unittest.TestCase):
-    """Exercises the legacy single-file dashboard when no React build exists."""
+class DashboardMissingBuildTests(unittest.TestCase):
+    """No React build on disk: /dashboard and its assets 404."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -183,22 +182,12 @@ class DashboardFallbackTests(unittest.TestCase):
         conn.close()
         return status, data, response_headers
 
-    def test_legacy_html_served_when_build_missing(self):
-        status, data, headers = self.request('/dashboard')
-        self.assertEqual(status, 200)
-        self.assertEqual(data, paths.dashboard_html().read_bytes())
-        self.assertEqual(headers['Cache-Control'], 'no-store')
-        self.assertIn("script-src 'unsafe-inline'", headers['Content-Security-Policy'])
-        self.assertNotIn(self.handler.local_token.encode(), data)
-        self.assertNotIn(b'alert(', data)
-
     def test_asset_subpath_404s_without_a_build(self):
         status, _, _ = self.request('/dashboard/assets/index.js')
         self.assertEqual(status, 404)
 
-    def test_both_missing_is_404_json(self):
-        with patch.object(paths, 'dashboard_html', return_value=self.missing_build / 'dashboard.html'):
-            status, data, headers = self.request('/dashboard')
+    def test_missing_build_is_404_json(self):
+        status, data, headers = self.request('/dashboard')
         self.assertEqual(status, 404)
         self.assertEqual(headers['Content-Type'], 'application/json')
         self.assertIn('error', json.loads(data))

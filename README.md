@@ -474,7 +474,7 @@ src/routewise/          the package (single source of truth for behaviour)
   install.py            provider registration
   setup_token.py        loopback bearer token
   cli.py                routewise {serve,route,install,dashboard-user}
-  data/                 tracked defaults: routes.example.json, dashboard.html
+  data/                 tracked defaults: routes.example.json, dashboard/ (React build)
   data/dashboard/       committed React dashboard build
 dashboard/              React + TypeScript + Vite source (own package.json)
 scripts/                serve.sh, build_matrix, smoke tests

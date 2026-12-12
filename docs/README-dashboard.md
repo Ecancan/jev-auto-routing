@@ -9,7 +9,7 @@ Open `http://127.0.0.1:8766/dashboard` (or the router's allow-listed HTTPS name)
 - **Password change** signs out the account's other sessions. **Access → Accounts** adds accounts, sets a temporary password (the user must change it) and removes accounts; the last account and your own cannot be removed.
 - **Recovery from a terminal:** `routewise dashboard-user list` and `routewise dashboard-user set-password <email>` (prompts, or `--password-stdin`).
 
-The UI is a prebuilt React + TypeScript single-page app, committed under `src/routewise/data/dashboard/` (`index.html` plus hashed `assets/`). The Python package stays dependency-free: nothing at runtime needs Node, npm, or a build step. If that build is missing, the server falls back to the legacy single-file `src/routewise/data/dashboard.html` (kept for compatibility); see [Serving and fallback](#serving-and-fallback).
+The UI is a prebuilt React + TypeScript single-page app, committed under `src/routewise/data/dashboard/` (`index.html` plus hashed `assets/`). The Python package stays dependency-free: nothing at runtime needs Node, npm, or a build step. If that build is missing, `/dashboard` returns 404.
 
 ## Developing the dashboard
 
@@ -55,11 +55,11 @@ Every key of `routes.json` is editable from the panel; saved changes are validat
 
 API and subscription identity is derived from the **executed provider**, not a route named `subscription`. Backend inference errors return an HTTP/SSE error and do not silently trigger paid inference failover.
 
-## Serving and fallback
+## Serving
 
 `GET /dashboard` serves the React build's `index.html` when `src/routewise/data/dashboard/index.html` exists, with `Cache-Control: no-store` (it names the current hashed asset filenames, so it must always be revalidated) and a tightened CSP (`script-src 'self'`, no `unsafe-inline` for scripts). `GET /dashboard/assets/<file>` serves the matching hashed asset with `Cache-Control: ...immutable` and a strict extension allowlist + MIME map; any traversal attempt, symlink escape, or extension outside the allowlist 404s, the same response a path that simply doesn't exist gets, so a prober learns nothing. `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, the loopback Host check and the foreign-Origin rejection all still apply, same as every other route.
 
-When the build directory is missing (a checkout that skipped `npm run build`, or a historical install), `/dashboard` falls back to the legacy single-file `data/dashboard.html`, serving it with its own looser CSP (it has inline `<script>`/`<style>`, since it predates the external-assets build). `tests/test_dashboard.py` covers both paths explicitly so the fallback can't silently rot.
+When the build directory is missing (a checkout that skipped `npm run build`), `/dashboard` returns a 404 JSON error. `tests/test_dashboard.py` covers both cases.
 
 ## Endpoints
 

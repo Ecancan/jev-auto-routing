@@ -39,7 +39,7 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-routewise = ["data/*.json", "data/*.html", "data/*.md", "data/dashboard/*", "data/dashboard/assets/*"]
+routewise = ["data/*.json", "data/*.md", "data/dashboard/*", "data/dashboard/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -328,7 +328,6 @@ fn dispatch(app: &App, req: &Req, sink: &Sink) {
 
 // ------------------------------------------------------------------ dashboard
 
-const LEGACY_DASHBOARD_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const REACT_DASHBOARD_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 fn mime_for(ext: &str) -> Option<&'static str> {
@@ -373,16 +372,6 @@ fn serve_dashboard_index(sink: &Sink) {
             "text/html; charset=utf-8",
             "no-store",
             REACT_DASHBOARD_CSP,
-        );
-    }
-    let legacy = crate::paths::dashboard_html();
-    if legacy.is_file() {
-        return send_dashboard_file(
-            sink,
-            &legacy,
-            "text/html; charset=utf-8",
-            "no-store",
-            LEGACY_DASHBOARD_CSP,
         );
     }
     sink.error(404, "dashboard not installed");
